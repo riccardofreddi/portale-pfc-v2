@@ -28,6 +28,8 @@
  */
 import { db } from './db'
 import {
+  assicuraCampanellaGiornaliera,
+  buildScadenzaNotificaText,
   giorniDiPreavviso,
   giorniMancanti,
   notifyPreavvisoDiOggi,
@@ -153,7 +155,7 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
       // Campanella silenziosa SEMPRE (una al giorno per file, guardia
       // interna a notifyScadenzaOggi): il giorno resta visibile dentro
       // l'app anche se la push non parte.
-      await notifyScadenzaOggi({
+      const campanellaOggi = await notifyScadenzaOggi({
         scadenzaId: s.id,
         userId: s.userId,
         username: s.user.username,
@@ -193,13 +195,15 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
       }
       // v4.95 — voce del registro per la sveglia del giorno stesso + prova
       // campanella letta (il cliente l'ha aperta in app).
+      // v4.96 — la campanella quotidiana si racconta come le altre: creata
+      // adesso o gia' in app dal mattino (fatto del server, non una frase fissa).
       vociSveglie.push({
         filePath: s.filePath,
         titolo: s.titolo,
         dataScadenza: s.dataScadenza,
         anticipo: s.anticipoGiorni,
         g: 0,
-        esito: testoEsitoOggi(pushOggi),
+        esito: testoEsitoOggi(pushOggi, campanellaOggi.campanellaCreata),
         letta: await campanellaLetta(s.userId, s.filePath),
       })
       continue
@@ -213,6 +217,20 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
     // (un avviso solo) e la voce del registro dice la verita' completa.
     if (s.notificata && s.pushInviata) {
       if (giorniDiPreavviso(s.anticipoGiorni).includes(giorni)) {
+        // v4.96 — OGNI AVVISO DEL PIANO ARRIVA ANCHE IN CAMPANELLA, anche
+        // quando la push di rete e' gia' consegnata (richiesta dell'utente
+        // del 20/11/2026): la sveglia del telefono resta l'avviso vero, ma
+        // in app adesso c'e' la riga del giorno da cliccare, una sola per
+        // file (guardia assicuraCampanellaGiornaliera). Prima questo ramo
+        // taceva del tutto e la campanella dei giorni 3/1 non nasceva mai.
+        const campanellaCreata = (
+          await assicuraCampanellaGiornaliera({
+            userId: s.userId,
+            filePath: s.filePath,
+            text: buildScadenzaNotificaText(s.titolo, s.dataScadenza, oggi),
+            oggi,
+          })
+        ).creata
         vociSveglie.push({
           filePath: s.filePath,
           titolo: s.titolo,
@@ -220,7 +238,7 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
           anticipo: s.anticipoGiorni,
           g: giorni,
           esito: testoEsitoPreavviso({
-            campanellaCreata: false,
+            campanellaCreata,
             push: 'gia-consegnata',
             giorni,
             emailInviata: false,

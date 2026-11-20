@@ -32,6 +32,18 @@
  * del telefono, che restano alle prove vere (allarmeLocaleIl, pushInviata,
  * emailInviata, campanella letta). Il "Prova al 100%" resta alla pillola.
  *
+ * v4.96 — DUE NOVITA' SULLA PROVA "VISTA IN APP":
+ *  1. la prova si scrive nel registro ADESSO che il cliente tocca la
+ *     campanella (segnaCampanellaLettaNelRegistro, chiamata da
+ *     POST /api/notifiche azione segna_lette): prima la catturava solo il
+ *     giro del giorno dopo, ma l'app cancella le notifiche lette alla
+ *     chiusura del pannello e la lettura poteva sparire prima di essere
+ *     registrata. Nel registro e' DURABLE: nessuna pulizia la tocca.
+ *  2. la campanella in app nasce OGNI giorno di piano (10/3/1/anticipo e
+ *     giorno stesso), non piu' solo al primo avvio: un avviso del piano =
+ *     una campanella cliccabile quel giorno (richiesta dell'utente del
+ *     20/11/2026: "ogni notifica arriva anche in campanella").
+ *
  * Tutto best-effort: il registro non puo' MAI rompere il giro che lo
  * scrive (stesso principio di registraGiro v4.87).
  */
@@ -149,9 +161,13 @@ export function testoEsitoPreavviso(opts: {
  * La frase della sveglia del GIORNO STESSO (g=0): campanella quotidiana +
  * la riserva "Scade OGGI" (consegnata / taciuta perche' la sveglia e'
  * stata confermata dal telefono / non consegnata: riprova).
+ * v4.96: la campanella quotidiana si racconta come le altre (creata oggi /
+ * gia' in app dal mattino) invece di dire sempre la stessa frase.
  */
-export function testoEsitoOggi(push: StatoPush): string {
-  const parti: string[] = ['campanella quotidiana in app']
+export function testoEsitoOggi(push: StatoPush, campanellaCreata = true): string {
+  const parti: string[] = [
+    campanellaCreata ? 'campanella quotidiana creata in app' : 'campanella quotidiana già in app',
+  ]
   if (push === 'consegnata') parti.push('push "Scade OGGI" consegnata')
   if (push === 'taciuta-sveglia')
     parti.push('push "Scade OGGI" taciuta: sveglia confermata dal telefono')
@@ -204,6 +220,47 @@ export async function campanellaLetta(userId: string, filePath: string): Promise
       select: { id: true },
     })
     return !!n
+  } catch {
+    return false
+  }
+}
+
+/**
+ * v4.96 — LA PROVA "VISTA IN APP" SI SCRIVE AL TOCCO, non al giro dopo.
+ * Il cliente ha aperto la campanella di questa scadenza (notifications.read
+ * appena messo a true da POST /api/notifiche azione segna_lette): il fatto
+ * entra NEL REGISTRO subito, cosi' resta vero anche se l'app cancella la
+ * riga letta alla chiusura del pannello ("pulisci lette", progetto v4.5
+ * dell'app) prima del prossimo giro del check.
+ * Se la scadenza non ha ancora una voce nel registro (la campanella e'
+ * stata aperta prima che il giro scrivesse qualcosa, es. creata al
+ * caricamento del documento), la voce minima nasce dalle righe vive della
+ * scadenza: t/sc/ant veri, voci vuote (le scrivera' il giro).
+ * Ritorna true se ha scritto ora, false se nulla da scrivere (gia' letta,
+ * scadenza assente o pagata). Best-effort: errore = false, mai un'eccezione.
+ */
+export async function segnaCampanellaLettaNelRegistro(filePath: string): Promise<boolean> {
+  try {
+    if (!filePath) return false
+    const reg = await leggiRegistroSveglie()
+    let voce = reg[filePath]
+    if (voce?.letta) return false // prova gia' registrata: zero scritture
+    if (!voce) {
+      const s = await db.scadenza.findUnique({
+        where: { filePath },
+        select: { titolo: true, dataScadenza: true, anticipoGiorni: true, pagata: true },
+      })
+      if (!s || s.pagata) return false
+      voce = { t: s.titolo, sc: s.dataScadenza.toISOString(), ant: s.anticipoGiorni, letta: false, voci: {} }
+      reg[filePath] = voce
+    }
+    voce.letta = true // una volta letta resta letta (stessa regola di unisciVoci)
+    await db.systemSetting.upsert({
+      where: { key: CHIAVE_SVEGLIE },
+      update: { value: JSON.stringify(reg) },
+      create: { key: CHIAVE_SVEGLIE, value: JSON.stringify(reg) },
+    })
+    return true
   } catch {
     return false
   }

@@ -79,6 +79,7 @@
 import { db } from './db'
 import { sendPushToUserCanali } from './push'
 import { sendEmail } from './email'
+import { giorniDiPreavviso } from './pfc-utils'
 
 /**
  * v4.87 — Finestra della push "Scade OGGI": la push del giorno stesso parte
@@ -137,6 +138,50 @@ export function isScadenzaImminente(
 ): boolean {
   if (pagata) return false
   return giorniMancanti(dataScadenza, oggi) <= anticipoGiorni
+}
+
+/**
+ * v4.96 — UNA CAMPANELLA AL GIORNO PER FILE: la campanella in app del
+ * piano avvisi (richiesta dell'utente del 20/11/2026: "ogni notifica
+ * arriva anche in campanella"). Se per questo utente e questo documento
+ * non esiste NESSUNA campanella creata OGGI (ne' 'scadenza', ne'
+ * 'scadenza_oggi', ne' 'scadenza_oggi_pending': i tre tipi che il piano
+ * puo' produrre in giornata, v4.118), la crea; se esiste gia' tace e
+ * dice che era in app. Idempotente: cron + chance di riserva + giri
+ * manuali sovrapposti = sempre UNA riga al giorno, mai il doppione.
+ * L'inizio giornata e' mezzanotte UTC del server (come le guardie
+ * v4.118 di notifyScadenzaOggi/notifyScadenzaDiOggi: stessa citta',
+ * stessa mezzanotte per tutto il piano campanelle).
+ */
+export async function assicuraCampanellaGiornaliera(params: {
+  userId: string
+  filePath: string
+  text: string
+  oggi: Date
+}): Promise<{ creata: boolean }> {
+  const inizioGiornata = new Date(
+    params.oggi.getFullYear(),
+    params.oggi.getMonth(),
+    params.oggi.getDate()
+  )
+  const giaOggi = await db.notification.findFirst({
+    where: {
+      userId: params.userId,
+      detail: params.filePath,
+      ts: { gte: inizioGiornata },
+      OR: [{ type: 'scadenza_oggi' }, { type: 'scadenza_oggi_pending' }, { type: 'scadenza' }],
+    },
+  })
+  if (giaOggi) return { creata: false }
+  await db.notification.create({
+    data: {
+      userId: params.userId,
+      type: 'scadenza',
+      text: params.text,
+      detail: params.filePath,
+    },
+  })
+  return { creata: true }
 }
 
 export function buildScadenzaNotificaText(titolo: string, dataScadenza: Date, oggi = new Date()): string {
@@ -198,19 +243,34 @@ export async function notifyScadenzaImminente(params: {
 
   const text = buildScadenzaNotificaText(params.titolo, params.dataScadenza, oggi)
 
-  // La campanella (Notification DB) la creiamo UNA SOLA VOLTA: evita duplicati
-  // se il cron ritenta giorno dopo giorno. Se l'admin ricarica la stessa
-  // scadenza (forceNotifica) la ricreiamo per "riaccendere" il badge.
-  // (v4.83: l'id non serve piu' nel data della push — la push di preavviso
-  // non esiste piu' — quindi non lo tratteniamo.)
+  // v4.96 — LA CAMPANELLA IN APP NASCE OGNI GIORNO DI PIANO. Fino alla
+  // v4.95 la creavamo UNA SOLA VOLTA per scadenza (guardia sul flag
+  // notificata, scritto al primo avvio e mai piu' ripulito): il primo
+  // giorno di finestra scriveva la riga in campanella e poi i giorni 3
+  // e 1 (e ogni altro giorno di piano con la push gia' consegnata)
+  // restavano SENZA riga: l'avviso vero era la sveglia/push del telefono,
+  // ma nella campanella in app non c'era nulla da cliccare e il titolare
+  // leggeva "il messaggio non e' arrivato" (caso reale 20/11/2026,
+  // Glifato). Da oggi la regola e' quella chiesta dall'utente: OGNI
+  // avviso del piano arriva ANCHE in campanella — una riga al giorno per
+  // file (guardia interna alla helper assicuraCampanellaGiornaliera,
+  // idempotente con giri sovrapposti). Il primo avvio resta sempre
+  // coperto (anche i giorni intermedi tipo g=2 di una scadenza entrata
+  // in ritardo), forceNotifica (admin ri-salva la scadenza) continua a
+  // riaccendere il badge ricreando la riga. Il flag notificata resta
+  // scritto piu' avanti (servono le guardie esterne del giro).
   const giaNotificata = await db.scadenza.findUnique({
     where: { id: params.scadenzaId },
     select: { notificata: true },
   })
+  const primoAvvio = !giaNotificata?.notificata
+  const giornoPiano = giorniDiPreavviso(anticipo).includes(
+    giorniMancanti(params.dataScadenza, oggi)
+  )
   // v4.95: il giro registra la sveglia con la frase giusta ("creata" vs
   // "già in app"): il fatto è se ADESSO la campanella nasce o esisteva già.
   let campanellaCreata = false
-  if (!giaNotificata?.notificata || params.forceNotifica) {
+  if (params.forceNotifica) {
     await db.notification.create({
       data: {
         userId: params.userId,
@@ -220,6 +280,15 @@ export async function notifyScadenzaImminente(params: {
       },
     })
     campanellaCreata = true
+  } else if (primoAvvio || giornoPiano) {
+    campanellaCreata = (
+      await assicuraCampanellaGiornaliera({
+        userId: params.userId,
+        filePath: params.filePath,
+        text,
+        oggi,
+      })
+    ).creata
   }
 
   // v4.83 — NIENTE PUSH DI PREAVVISO. Fino alla v4.82 qui il server mandava
@@ -339,6 +408,9 @@ export async function notifyScadenzaImminente(params: {
  * precedenti, ma AL MASSIMO UNA VOLTA AL GIORNO: la guardia e' la ricerca
  * di una campanella creata OGGI per lo stesso file, cosi' resta unico
  * anche se piu' sveglie (cron Vercel + sveglia di riserva) buscano insieme.
+ * v4.96: la guardia e il create vivono in assicuraCampanellaGiornaliera
+ * (la stessa helper dei giorni di piano) e il ritorno dice se la riga e'
+ * nata adesso o esisteva gia' (il registro di giro la racconta giusta).
  */
 export async function notifyScadenzaOggi(params: {
   scadenzaId: string
@@ -348,34 +420,15 @@ export async function notifyScadenzaOggi(params: {
   filePath: string
   dataScadenza: Date
   oggi?: Date
-}): Promise<{ notified: boolean; pushSent: number; emailSent: boolean }> {
+}): Promise<{ notified: boolean; pushSent: number; emailSent: boolean; campanellaCreata: boolean }> {
   const oggi = params.oggi ?? new Date()
-  const inizioGiornata = new Date(oggi.getFullYear(), oggi.getMonth(), oggi.getDate())
   const text = buildScadenzaNotificaText(params.titolo, params.dataScadenza, oggi)
 
-  // Guardia anti-doppione: una campanella per questo file esiste GIA' creata
-  // oggi? (copre sia il promemoria normale sia un eventuale "oggi" gemello)
-  // v4.118 — la guardia guarda ENTRAMBI i tipi ('scadenza' e 'scadenza_oggi'):
-  // prima vedeva solo 'scadenza' e, se la push di mattina presto aveva gia'
-  // creato la sua campanella 'scadenza_oggi', questa funzione ne aggiungeva
-  // una seconda per lo stesso documento.
-  const giaOggi = await db.notification.findFirst({
-    where: {
-      userId: params.userId,
-      detail: params.filePath,
-      ts: { gte: inizioGiornata },
-      OR: [{ type: 'scadenza_oggi' }, { type: 'scadenza_oggi_pending' }, { type: 'scadenza' }],
-    },
-  })
-  if (giaOggi) return { notified: false, pushSent: 0, emailSent: false }
-
-  await db.notification.create({
-    data: {
-      userId: params.userId,
-      type: 'scadenza',
-      text,
-      detail: params.filePath,
-    },
+  const { creata: campanellaCreata } = await assicuraCampanellaGiornaliera({
+    userId: params.userId,
+    filePath: params.filePath,
+    text,
+    oggi,
   })
 
   // v4.62 — Qui finisce il lavoro del server il giorno stesso: solo la
@@ -385,8 +438,9 @@ export async function notifyScadenzaOggi(params: {
   // GitHub arrivava nel pomeriggio) e l'email sembrava un secondo
   // promemoria. I clienti senza app sono gia' coperti dal primo avviso:
   // push di anticipo nei giorni prima + email di fallback entro i 2 giorni
-  // finali. Il ritorno resta compatibile: pushSent 0, emailSent false.
-  return { notified: true, pushSent: 0, emailSent: false }
+  // finali. Il ritorno resta compatibile: pushSent 0, emailSent false,
+  // notified = la campanella e' nata adesso (come le vecchie semantiche).
+  return { notified: campanellaCreata, pushSent: 0, emailSent: false, campanellaCreata }
 }
 
 /**

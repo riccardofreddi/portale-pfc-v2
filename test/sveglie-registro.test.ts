@@ -26,11 +26,12 @@ import {
   unisciVoci,
   testoEsitoPreavviso,
   testoEsitoOggi,
+  segnaCampanellaLettaNelRegistro,
   CHIAVE_SVEGLIE,
   GIORNI_CONSERVAZIONE,
   type RegistroSveglie,
 } from '../src/lib/sveglie-registro'
-import { db, resetNotifiche, aggiungiNotifica } from './mocks/db'
+import { db, resetNotifiche, aggiungiNotifica, elenco } from './mocks/db'
 import { sendPushToUserCanali } from './mocks/push'
 
 jest.mock('../src/lib/push', () => require('./mocks/push'))
@@ -133,11 +134,12 @@ describe('funzioni pure — la forma del registro', () => {
     expect(testoEsitoPreavviso({ campanellaCreata: true, push: 'none', giorni: 3, emailInviata: true })).toContain('email di cortesia inviata')
   })
 
-  test('testoEsitoOggi: campanella quotidiana + la riserva "Scade OGGI"', () => {
-    expect(testoEsitoOggi('none')).toBe('campanella quotidiana in app')
-    expect(testoEsitoOggi('consegnata')).toContain('push "Scade OGGI" consegnata')
-    expect(testoEsitoOggi('taciuta-sveglia')).toContain('sveglia confermata dal telefono')
-    expect(testoEsitoOggi('fallita')).toContain('non consegnata: il giro riprova')
+  test('testoEsitoOggi: campanella quotidiana creata o già in app + la riserva "Scade OGGI"', () => {
+    expect(testoEsitoOggi('none', true)).toBe('campanella quotidiana creata in app')
+    expect(testoEsitoOggi('none', false)).toBe('campanella quotidiana già in app')
+    expect(testoEsitoOggi('consegnata', true)).toContain('push "Scade OGGI" consegnata')
+    expect(testoEsitoOggi('taciuta-sveglia', true)).toContain('sveglia confermata dal telefono')
+    expect(testoEsitoOggi('fallita', true)).toContain('non consegnata: il giro riprova')
   })
 
   test('pulisciRegistro: restano le vive e le passate recenti, escono pagate, vecchie e cancellate', () => {
@@ -212,7 +214,7 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     expect(db.notification.create).toHaveBeenCalled()
   })
 
-  test('giorno stesso (g=0): voce "giorno stesso" con campanella quotidiana + push "Scade OGGI" consegnata', async () => {
+  test('giorno stesso (g=0): voce "giorno stesso" con campanella quotidiana creata + push "Scade OGGI" consegnata', async () => {
     jest.useFakeTimers().setSystemTime(ADESSO)
     righeGiroEScadenzaPrune([scadenzaDiOggi], [])
     await eseguiCheckScadenze('test')
@@ -220,10 +222,28 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     const reg = leggiRegistro(upsertSveglie())
     expect(Object.keys(reg)).toEqual([FP])
     expect(reg[FP].voci['0']).toBeDefined()
-    expect(reg[FP].voci['0'].esito).toContain('campanella quotidiana in app')
+    expect(reg[FP].voci['0'].esito).toContain('campanella quotidiana creata in app')
     expect(reg[FP].voci['0'].esito).toContain('push "Scade OGGI" consegnata')
     // la push di riserva e' davvero partita (fcm 1)
     expect(sendPushToUserCanali).toHaveBeenCalled()
+  })
+
+  test('giorno stesso con la campanella gia\' in app (creata al mattino): la voce dice "gi\u00e0 in app" e la push parte lo stesso', async () => {
+    jest.useFakeTimers().setSystemTime(ADESSO)
+    aggiungiNotifica({
+      userId: 'u1',
+      type: 'scadenza',
+      detail: FP,
+      text: 'gi\u00e0 in app dal mattino',
+      ts: new Date('2026-10-26T07:30:00Z'), // 08:30 it.: campanella del mattino
+    })
+    righeGiroEScadenzaPrune([scadenzaDiOggi], [])
+    await eseguiCheckScadenze('test')
+
+    const reg = leggiRegistro(upsertSveglie())
+    expect(reg[FP].voci['0'].esito).toContain('campanella quotidiana già in app')
+    // nessuna doppia campanella: resta UNA riga per il giorno
+    expect(elenco().filter((n) => n.detail === FP)).toHaveLength(1)
   })
 
   test('campanella aperta dal cliente (read=true): la voce porta la prova "letta" che resta durable', async () => {
@@ -289,7 +309,7 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     expect(giro.update.value).toContain('sveglie:0')
   })
 
-  test('push di rete gia\' consegnata ai giorni di piano precedenti: il giro tace ma la voce del piano esiste (g=1)', async () => {
+  test('push di rete gia\' consegnata ai giorni di piano precedenti (g=1): il giro NON pusha ma la campanella del giorno nasce lo stesso (v4.96)', async () => {
     jest.useFakeTimers().setSystemTime(ADESSO)
     const g1 = {
       ...scadenzaDiPiano,
@@ -300,13 +320,129 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     righeGiroEScadenzaPrune([g1], [])
     await eseguiCheckScadenze('test')
 
-    // il giro non ricrea la campanella e non spara push (tace di proposito)
-    expect(db.notification.create).not.toHaveBeenCalled()
+    // v4.96: la push tace (un avviso di rete solo) ma la campanella del
+    // giorno di piano nasce: ogni avviso arriva anche in campanella.
     expect(sendPushToUserCanali).not.toHaveBeenCalled()
-    // ma la sveglia del piano e' registrata con la verita' completa
+    expect(db.notification.create).toHaveBeenCalledTimes(1)
+    expect(elenco()[0].type).toBe('scadenza')
+    expect(elenco()[0].text).toBe('Certificato P.IVA Glifato: scade tra 1 giorno (27/10/2026)')
     const reg = leggiRegistro(upsertSveglie())
     expect(reg[FP].voci['1']).toBeDefined()
-    expect(reg[FP].voci['1'].esito).toContain('campanella avvisi già in app')
+    expect(reg[FP].voci['1'].esito).toContain('campanella avvisi creata in app')
     expect(reg[FP].voci['1'].esito).toContain('push di rete già consegnata in un giro precedente: il giro tace')
+  })
+
+  test('giorno di piano con sveglia armata ma push mai consegnata (g=3, caso Glifato 19/11): campanella del giorno creata (prima non nasceva)', async () => {
+    jest.useFakeTimers().setSystemTime(ADESSO)
+    const g3 = {
+      ...scadenzaDiPiano,
+      notificata: true, // il piano e' partito giorni prima (es. primo avvio g=10)
+      pushInviata: false, // la push di rete non e' mai stata consegnata (sveglia armata)
+    }
+    righeGiroEScadenzaPrune([g3], [])
+    await eseguiCheckScadenze('test')
+
+    // fino alla v4.95 qui la campanella NON veniva creata (guardia
+    // notificata): da oggi ogni giorno di piano ha la sua riga in app.
+    expect(db.notification.create).toHaveBeenCalledTimes(1)
+    const reg = leggiRegistro(upsertSveglie())
+    expect(reg[FP].voci['3'].esito).toContain('campanella avvisi creata in app')
+    expect(reg[FP].voci['3'].esito).toContain('push di rete taciuta: sveglia armata')
+  })
+
+  test('UNA campanella al giorno per file: il secondo giro dello stesso giorno non duplica (voce "gi\u00e0 in app")', async () => {
+    jest.useFakeTimers().setSystemTime(ADESSO)
+    const g1 = {
+      ...scadenzaDiPiano,
+      dataScadenza: new Date('2026-10-27T00:00:00Z'),
+      notificata: true,
+      pushInviata: true,
+    }
+    righeGiroEScadenzaPrune([g1], [])
+    await eseguiCheckScadenze('test')
+    await eseguiCheckScadenze('test-rigiorno') // cron + chance sovrapposta, stesso giorno
+
+    expect(db.notification.create).toHaveBeenCalledTimes(1) // mai il doppione
+    // il registro dell'ULTIMO giro (le chiamate sono due: primo e secondo giro)
+    const ultime = (db.systemSetting.upsert as jest.Mock).mock.calls
+      .map((c) => c[0])
+      .filter((u) => u.where?.key === CHIAVE_SVEGLIE)
+    expect(ultime.length).toBeGreaterThanOrEqual(2)
+    const reg = leggiRegistro(ultime[ultime.length - 1].update.value)
+    expect(reg[FP].voci['1'].esito).toContain('campanella avvisi già in app')
+    expect(elenco()).toHaveLength(1)
+  })
+})
+
+describe('segnaCampanellaLettaNelRegistro — la prova "Vista in app" scritta al tocco (v4.96)', () => {
+  function registroCon(letta: boolean) {
+    ;(db.systemSetting.findUnique as jest.Mock).mockImplementation(async ({ where }: any) => {
+      if (where?.key === CHIAVE_SVEGLIE)
+        return {
+          value: JSON.stringify({
+            [FP]: {
+              t: 'Certificato P.IVA Glifato',
+              sc: '2026-10-29T00:00:00Z',
+              ant: 3,
+              letta,
+              voci: { '3': { il: '2026-10-26T09:30:00Z', esito: 'campanella avvisi creata in app' } },
+            },
+          }),
+        }
+      return null
+    })
+  }
+
+  test('voce presente (letta=false): letta diventa true e il registro viene riscritto', async () => {
+    registroCon(false)
+    const scritta = await segnaCampanellaLettaNelRegistro(FP)
+    expect(scritta).toBe(true)
+    const chiamata = (db.systemSetting.upsert as jest.Mock).mock.calls
+      .map((c) => c[0])
+      .find((u) => u.where?.key === CHIAVE_SVEGLIE)
+    expect(leggiRegistro(chiamata.update.value)[FP].letta).toBe(true)
+    // la voce della sveglia resta intatta: la prova si AGGIUNGE, non cancella
+    expect(leggiRegistro(chiamata.update.value)[FP].voci['3'].esito).toContain('creata in app')
+  })
+
+  test('voce assente ma scadenza viva: la voce minima nasce dalle righe vive, letta=true', async () => {
+    ;(db.systemSetting.findUnique as jest.Mock).mockResolvedValue(null) // registro vuoto
+    ;(db.scadenza.findUnique as jest.Mock).mockResolvedValue({
+      titolo: 'Certificato P.IVA Glifato',
+      dataScadenza: new Date('2026-10-29T00:00:00Z'),
+      anticipoGiorni: 3,
+      pagata: false,
+    })
+    const scritta = await segnaCampanellaLettaNelRegistro(FP)
+    expect(scritta).toBe(true)
+    const chiamata = (db.systemSetting.upsert as jest.Mock).mock.calls
+      .map((c) => c[0])
+      .find((u) => u.where?.key === CHIAVE_SVEGLIE)
+    const reg = leggiRegistro(chiamata.update.value)
+    expect(reg[FP].letta).toBe(true)
+    expect(reg[FP].t).toBe('Certificato P.IVA Glifato')
+    expect(reg[FP].ant).toBe(3)
+  })
+
+  test('gia\' letta: zero scritture (return false)', async () => {
+    registroCon(true)
+    const scritta = await segnaCampanellaLettaNelRegistro(FP)
+    expect(scritta).toBe(false)
+    expect(db.systemSetting.upsert).not.toHaveBeenCalled()
+  })
+
+  test('scadenza pagata o cancellata: nessuna prova inventata (return false)', async () => {
+    ;(db.systemSetting.findUnique as jest.Mock).mockResolvedValue(null)
+    ;(db.scadenza.findUnique as jest.Mock).mockResolvedValue({
+      titolo: 'Pagata',
+      dataScadenza: new Date('2026-10-29T00:00:00Z'),
+      anticipoGiorni: 3,
+      pagata: true,
+    })
+    expect(await segnaCampanellaLettaNelRegistro(FP)).toBe(false)
+    ;(db.scadenza.findUnique as jest.Mock).mockResolvedValue(null) // cancellata
+    expect(await segnaCampanellaLettaNelRegistro(FP)).toBe(false)
+    expect(await segnaCampanellaLettaNelRegistro('')).toBe(false)
+    expect(db.systemSetting.upsert).not.toHaveBeenCalled()
   })
 })
