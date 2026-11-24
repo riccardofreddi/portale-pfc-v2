@@ -1,12 +1,21 @@
 /**
  * /api/documenti/scadenza/list
  * GET - restituisce le scadenze del cliente loggato (solo quelle non ancora
- * passate). Usato dal banner "Scadenze imminenti" nell'area cliente.
+ * passate). Usato dal banner "Scadenze imminenti" nell'area cliente e
+ * dall'app (sync sveglie, ?giorni=90).
+ *
+ * v4.97 — oltre a restituire la lista, assicura le CAMPANELLE DEL PIANO di
+ * oggi (giorni anticipo/10/3/1 + giorno stesso): la riga in campanella nasce
+ * alla PRIMA apertura dell'app, non al giro del cron delle 10:15 — prima,
+ * chi entrava in app tra le 08:30 (sveglia) e le 10:15 (giro) trovava la
+ * campanella vuota nonostante l'avviso sul telefono. Stessa guardia del
+ * giro (una riga al giorno per file), nessuna push/email da qui,
+ * best-effort (vedi assicuraCampanellePianoDiOggi in scadenza-notify.ts).
  */
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { getSession } from '@/lib/auth'
-import { giorniMancanti } from '@/lib/scadenza-notify'
+import { giorniMancanti, assicuraCampanellePianoDiOggi } from '@/lib/scadenza-notify'
 
 export const dynamic = 'force-dynamic'
 
@@ -58,6 +67,20 @@ export async function GET(req: NextRequest) {
     const giorni = giorniMancanti(s.dataScadenza, oggi)
     return giorniLista != null ? giorni <= giorniLista : giorni <= s.anticipoGiorni
   })
+
+  // v4.97 — LE CAMPANELLE DEL PIANO NASCONO QUI, ALLA PRIMA APERTURA
+  // DELL'APP (caso reale 24/11/2026: sveglia "Scade tra 6 giorni" alle
+  // 08:30 perfetta, ma entrando in app la campanella era vuota perche' la
+  // riga la scriveva solo il giro del cron alle 10:15). Per ogni scadenza
+  // il cui oggi e' un giorno di piano (anticipo/10/3/1) o il giorno stesso,
+  // assicura la riga con la stessa guardia del giro (una al giorno per
+  // file): il cliente entra, e nel giro di un secondo la campanella ha il
+  // messaggio da cliccare. Best-effort: non puo' rompere la lista.
+  await assicuraCampanellePianoDiOggi({
+    userId: user.id,
+    scadenze: imminenti,
+    oggi,
+  }).catch(() => {})
 
   // v4.81 — LA LISTA DICE SE LA PUSH "SCADE OGGI" È GIÀ STATA CONSEGNATA.
   // L'app, aprendosi DOPO le 08:30, non deve ripetere l'avviso locale di

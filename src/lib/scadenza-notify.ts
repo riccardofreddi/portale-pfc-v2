@@ -184,6 +184,72 @@ export async function assicuraCampanellaGiornaliera(params: {
   return { creata: true }
 }
 
+/**
+ * v4.97 — LE CAMPANELLE DEL PIANO NASCONO ALLA PRIMA APERTURA DELL'APP,
+ * NON AL GIRO DELLE 10:15 (caso reale 24/11/2026, scadenza del 30/11 con
+ * anticipo 6: sveglia "Scade tra 6 giorni" alle 08:30 perfetta, ma
+ * entrando in app subito dopo la campanella era VUOTA — la riga la creava
+ * il giro del cron alle 10:15: un buco di un'ora e tre quarti in cui il
+ * telefono mostrava l'avviso e l'app sembrava non aver ricevuto nulla).
+ * La v4.96 aveva corretto QUALE giorni hanno la campanella (tutti i giorni
+ * del piano), non QUANDO nasce: qui nasce quando il cliente guarda.
+ *
+ * Chiamata da /api/documenti/scadenza/list (l'endpoint che l'app contatta
+ * a OGNI apertura e la web usa per il banner): per ogni scadenza attiva
+ * il cui OGGI e' un giorno di piano (anticipo/10/3/1) oppure il giorno
+ * stesso, assicura la riga in campanella con la STESSA guardia del giro
+ * (assicuraCampanellaGiornaliera: una sola riga al giorno per file, stessa
+ * mezzanotte, idempotente con giri e aperture sovrapposte). Testo identico
+ * a quello della sveglia/push (buildScadenzaNotificaText: "scade tra N
+ * giorni" / "scade oggi"). Nessuna push e nessuna email da qui: l'avviso
+ * di rete resta compito del giro (sveglia armata = il telefono ha gia'
+ * parlato; chi non ha sveglie e non apre l'app ha il giro delle 10:15 e
+ * le sue reti). Best-effort: un errore su un file non blocca gli altri
+ * e non puo' rompere la risposta della lista.
+ *
+ * Coerenza con la macchina v4.118 del giorno stesso: la riga creata qui
+ * di mattino e' type 'scadenza', che NON blocca la push di riserva (le
+ * guardie sono separate) e alla push accettata viene morfata in
+ * 'scadenza_oggi' (presa dello slot, v4.78c) — una sola riga a fine
+ * giornata, come sempre. Il giro delle 10:15 la racconta come "gia' in
+ * app": vero, e' nata alla prima apertura.
+ */
+export async function assicuraCampanellePianoDiOggi(params: {
+  userId: string
+  scadenze: Array<{
+    filePath: string
+    titolo: string
+    dataScadenza: Date
+    anticipoGiorni: number
+  }>
+  oggi?: Date
+}): Promise<{ create: number; filePaths: string[] }> {
+  const oggi = params.oggi ?? new Date()
+  const filePaths: string[] = []
+  for (const s of params.scadenze) {
+    try {
+      const giorni = giorniMancanti(s.dataScadenza, oggi)
+      // Solo giorni di piano (anticipo/10/3/1) o il giorno stesso: gli
+      // altri giorni non hanno ne' sveglia ne' campanella (comportamento
+      // invariato). Giorni negativi: scadenze passate, mai toccate.
+      if (giorni < 0) continue
+      const giornoPiano =
+        giorni === 0 || giorniDiPreavviso(s.anticipoGiorni).includes(giorni)
+      if (!giornoPiano) continue
+      const { creata } = await assicuraCampanellaGiornaliera({
+        userId: params.userId,
+        filePath: s.filePath,
+        text: buildScadenzaNotificaText(s.titolo, s.dataScadenza, oggi),
+        oggi,
+      })
+      if (creata) filePaths.push(s.filePath)
+    } catch {
+      // best-effort: la lista deve arrivare sempre
+    }
+  }
+  return { create: filePaths.length, filePaths }
+}
+
 export function buildScadenzaNotificaText(titolo: string, dataScadenza: Date, oggi = new Date()): string {
   const giorni = giorniMancanti(dataScadenza, oggi)
   const quando = giorni <= 0 ? 'scade oggi' : `scade tra ${giorni} ${giorni === 1 ? 'giorno' : 'giorni'}`
