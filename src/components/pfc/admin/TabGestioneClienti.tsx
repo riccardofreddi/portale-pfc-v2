@@ -15,7 +15,7 @@ import { usePfcStore } from '@/store/pfc'
 import { api } from '@/lib/api-client'
 import { toast } from 'sonner'
 import { UserPlus, Trash2, Edit, Loader2, Users, FolderOpen, Eye, EyeOff, Download, UploadCloud, Briefcase, ChevronDown, ChevronRight, Edit2, CalendarClock } from 'lucide-react'
-import { formatBytes, ottieniIconaFile, canPreviewFile, formatDateShort, MAX_FILE_SIZE_MB, giorniDiPreavviso, etichettaAnticipo, pillolaScadenza } from '@/lib/pfc-utils'
+import { formatBytes, ottieniIconaFile, canPreviewFile, formatDateShort, MAX_FILE_SIZE_MB, giorniDiPreavviso, etichettaAnticipo, pillolaScadenza, traduciEsitoSveglia } from '@/lib/pfc-utils'
 
 interface Cliente { username: string; name: string; email?: string | null; exemptMaintenance: boolean; createdAt: string }
 interface CassettoFile { nome: string; key: string; size: number; sizeStr: string; lastModified: Date | null }
@@ -652,12 +652,11 @@ export function TabGestioneClienti() {
                                                 (() => {
                                                   const sc = (f as unknown as { scadenza: { dataScadenza: string; anticipoGiorni: number; pagata?: boolean; notificata?: boolean; pushInviata?: boolean; emailInviata?: boolean; allarmeLocaleIl?: string | null; campanellaLetta?: boolean } }).scadenza
                                                   const pagata = !!sc.pagata
-                                                  // v4.93: la pillola della lista usa LA STESSA FUNZIONE della
+                                                  // v4.93/v4.98: la pillola della lista usa LA STESSA FUNZIONE della
                                                   // finestra Promemoria (pillolaScadenza in pfc-utils): una sola
                                                   // logica per lista e finestra, piu' incoerenze impossibili.
-                                                  // Nei giorni del piano la lista dice "🔔 sveglia oggi" come la
-                                                  // finestra dice "Avviso di oggi" — non piu' "in attesa" mentre
-                                                  // la sveglia e' suonata (caso reale 17/11/2026, Glifato).
+                                                  // v4.98: le parole sono le tre semplici della vetrina ("✓ visto
+                                                  // dal cliente" / "✓ arrivato" / "⏳ avvisi in corso").
                                                   const [ly, lm, ld] = sc.dataScadenza.split('-').map(Number)
                                                   const dataLista = new Date(ly, (lm || 1) - 1, ld || 1)
                                                   const pill = pillolaScadenza({ dataScadenza: dataLista, anticipoGiorni: sc.anticipoGiorni, notificata: sc.notificata, pushInviata: sc.pushInviata, emailInviata: sc.emailInviata, allarmeLocaleIl: sc.allarmeLocaleIl ?? null, campanellaLetta: sc.campanellaLetta === true }, new Date())
@@ -667,12 +666,12 @@ export function TabGestioneClienti() {
                                                       <span className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${pagata ? 'bg-emerald-100 text-emerald-700' : 'bg-amber-100 text-amber-700'}`}>
                                                         {pagata ? '✅' : '⏰'} {new Date(sc.dataScadenza).toLocaleDateString('it-IT')}
                                                       </span>
-                                                      {/* v4.93: stato di consegna in lista, identico alla finestra
+                                                      {/* v4.93/v4.98: stato di consegna in lista, identico alla finestra
                                                           Promemoria e aggiornato dal poll ogni 30 secondi. Verde =
-                                                          prova di consegna (sveglia confermata / push / email);
-                                                          amber "🔔 sveglia oggi" / "avviso in corso" = il piano
-                                                          avvisi sta agendo; '' = nessuna pillola (prima del piano
-                                                          o scadenza passata senza prova). */}
+                                                          "✓ visto dal cliente" (campanella aperta) o "✓ arrivato"
+                                                          (sveglia confermata / push / email); amber "⏳ avvisi in
+                                                          corso" = il piano avvisi sta agendo; '' = nessuna pillola
+                                                          (prima del piano o scadenza passata senza prova). */}
                                                       {!pagata && pill && pill.lista !== '' && (
                                                         <span className={`ml-1 px-1.5 py-0.5 rounded-full text-[10px] font-semibold ${clsPill}`}>{pill.lista}</span>
                                                       )}
@@ -968,7 +967,7 @@ export function TabGestioneClienti() {
           <DialogHeader>
             <DialogTitle className="flex items-center gap-2"><CalendarClock className="h-4 w-4 text-amber-600" /> Promemoria scadenza</DialogTitle>
             <DialogDescription>
-              La sveglia 8:30 sul telefono del cliente è l&apos;avviso principale nei giorni del piano qui sotto: la certezza al 100% è la pillola verde.
+              Il cliente riceve un avviso nei giorni del piano qui sotto — la sveglia delle 8:30 sul suo telefono — e un messaggio in app per ogni avviso. Stato e storia si aggiornano da soli.
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 py-2">
@@ -1011,13 +1010,21 @@ export function TabGestioneClienti() {
                 </div>
               )
             })()}
-            {/* Stato notifica (v4.93): UNA SOLA FUNZIONE (pillolaScadenza in
-                pfc-utils) decide pillola e frase, identica per LISTA e FINESTRA:
-                prima le due viste avevano logiche separate e il 17/11/2026 la
-                lista diceva "in attesa" mentre la finestra diceva "Avviso di
-                oggi" per la stessa scadenza. La finestra resta snella: pillola,
-                UNA riga corta e l'"Ultimo giro del check" (v4.93 taglia i
-                paragrafi lunghi della v4.91/v4.92). */}
+            {/* v4.98 — "COME STA ANDANDO": lo stato e la storia in UN SOLO box,
+                con parole umane (mossa 1 della semplificazione, richiesta
+                dell'utente: "i messaggi in archivio cliente promemoria sono
+                molto confusionari"). Prima: due box separati ("Stato notifica"
+                + "Sveglie registrate dal giro del check") con sette etichette
+                tecniche e testi di server ("push di rete taciuta", "il giro
+                tace") da ricostruire a mente. Ora: pillola con 3 parole
+                (pillolaScadenza, stessa funzione della lista) + la storia
+                degli avvisi in ordine di tempo (dal piu' vecchio al piu'
+                recente) con gli esiti tradotti da traduciEsitoSveglia + la
+                riga verde della lettura. Sparisce anche il paragrafo tecnico
+                "Ultimo giro del check scadenze ... {detail}" e la pillola
+                email separata: la storia racconta gia' tutto, il poll dei 30
+                secondi la aggiorna. Il motore (registro sveglie, giro delle
+                10:15, flag) NON e' toccato: cambia solo come viene mostrato. */}
             {scadenzaTarget?.had && (() => {
               const [wy, wm, wd] = scadenzaData.split('-').map(Number)
               const dataWin = new Date(wy, (wm || 1) - 1, wd || 1)
@@ -1033,71 +1040,55 @@ export function TabGestioneClienti() {
                 },
                 new Date(),
               )
-              const giro = checkLog ? new Date(checkLog.ts) : null
-              const giroValida = giro ? !isNaN(giro.getTime()) : false
-              const giroOre = giroValida ? giro!.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) : ''
-              const clsPill = pill?.tono === 'verde' ? 'bg-emerald-100 text-emerald-700' : pill?.tono === 'amber' ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600'
-              return (
-                <div className="space-y-1">
-                  <div className="flex flex-wrap items-center gap-2 text-sm">
-                    <Label className="text-slate-600">Stato notifica</Label>
-                    {pill && (
-                      <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold ${clsPill}`}>{pill.etichetta}</span>
-                    )}
-                    {pill?.tono === 'verde' && scadenzaTarget.emailInviata === true && (scadenzaTarget.pushInviata === true || scadenzaTarget.allarmeLocaleIl != null) && (
-                      <span className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold bg-sky-100 text-sky-700">📧 Email di cortesia inviata</span>
-                    )}
-                  </div>
-                  {pill?.riga && <p className="text-xs text-slate-500 pl-0.5">{pill.riga}</p>}
-                  {pill && pill.tono !== 'verde' && giroValida && (
-                    <p className="text-[11px] text-slate-400 pl-0.5">
-                      Ultimo giro del check scadenze: {giro!.toLocaleDateString('it-IT')} alle {giroOre} — {checkLog?.detail || 'esito non disponibile'}
-                    </p>
-                  )}
-                </div>
-              )
-            })()}
-            {/* v4.95 — SVEGLIE REGISTRATE DAL GIRO: la storia completa del piano
-                avvisi per questa scadenza, una riga per sveglia (giorni di
-                piano 10/3/1/anticipo + giorno stesso), con data/ora e cosa ha
-                fatto il giro del check. E' la risposta alla domanda "perche'
-                non ci sono tutte le scadenze notificate?": ora ognuna si vede
-                con il suo giorno. Il flag letta (campanella aperta dal cliente)
-                e' la prova "Vista in app", alimentata dal registro (durable
-                anche dopo "pulisci lette" nell'app) e dal poll. */}
-            {scadenzaTarget?.had && (() => {
               const reg = sveglieReg[scadenzaTarget.key]
               const voci = reg
                 ? Object.entries(reg.voci)
                     .map(([g, v]) => ({ g: Number(g), il: v.il, esito: v.esito }))
                     .filter((v) => Number.isFinite(v.g) && v.g >= 0)
-                    .sort((a, b) => b.g - a.g)
+                    .sort((a, b) => a.g - b.g)
                 : []
               const lettaInApp = (reg?.letta === true) || campanelleLette.has(scadenzaTarget.key)
+              const clsPill = pill?.tono === 'verde' ? 'bg-emerald-100 text-emerald-700' : pill?.tono === 'amber' ? 'bg-amber-100 text-amber-700' : 'bg-slate-100 text-slate-600'
+              // v4.98: il "Ultimo giro del check ... {detail}" tecnico e' sparito;
+              // la data/ora dell'ultimo controllo resta solo nel caso storia vuota
+              // (dice che il server e' attivo e non ha ancora niente da raccontare).
+              const giro = checkLog ? new Date(checkLog.ts) : null
+              const giroValida = giro ? !isNaN(giro.getTime()) : false
+              const giroOre = giroValida ? giro!.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' }) : ''
               return (
-                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 space-y-1">
-                  <p className="font-semibold text-slate-700">Sveglie registrate dal giro del check</p>
-                  {voci.length === 0 ? (
-                    <p>
-                      Il giro del check scrive qui una riga per OGNI sveglia del piano (giorni di piano + giorno stesso), con data, ora e cosa ha fatto. Per questa scadenza non c&apos;&egrave; ancora nessuna registrazione: la prima arriva il primo giorno di piano con il giro delle 10:15.
-                    </p>
-                  ) : (
-                    voci.map((v) => {
-                      const quando = new Date(v.il)
-                      const quandoOk = !isNaN(quando.getTime())
-                      return (
-                        <p key={v.g}>
-                          <span className="font-medium text-slate-700">{etichettaAnticipo(v.g)}</span>
-                          {quandoOk && (
-                            <> — {quando.toLocaleDateString('it-IT')} alle {quando.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })}</>
-                          )}
-                          : {v.esito}
-                        </p>
-                      )
-                    })
-                  )}
+                <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600 space-y-1.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <p className="font-semibold text-slate-700">Come sta andando</p>
+                    {pill && (
+                      <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-semibold ${clsPill}`}>{pill.etichetta}</span>
+                    )}
+                  </div>
+                  {pill?.riga && <p className="pl-0.5">{pill.riga}</p>}
+                  <div className="space-y-0.5 pt-1">
+                    <p className="font-semibold text-slate-700">Storia degli avvisi</p>
+                    {voci.length === 0 ? (
+                      <p>
+                        Nessun avviso ancora partito: la prima riga appare qui il primo giorno del piano, dopo il controllo automatico delle 10:15.
+                        {giroValida ? ` Ultimo controllo del server: ${giro!.toLocaleDateString('it-IT')} alle ${giroOre}.` : ''}
+                      </p>
+                    ) : (
+                      voci.map((v) => {
+                        const quando = new Date(v.il)
+                        const quandoOk = !isNaN(quando.getTime())
+                        return (
+                          <p key={v.g}>
+                            {quandoOk ? (
+                              <>{quando.toLocaleDateString('it-IT')} alle {quando.toLocaleTimeString('it-IT', { hour: '2-digit', minute: '2-digit' })} — </>
+                            ) : null}
+                            <span className="font-medium text-slate-700">{etichettaAnticipo(v.g)}</span>
+                            : {traduciEsitoSveglia(v.esito)}
+                          </p>
+                        )
+                      })
+                    )}
+                  </div>
                   {lettaInApp && (
-                    <p className="font-medium text-emerald-700">Campanella in app: aperta dal cliente — prova di lettura.</p>
+                    <p className="font-medium text-emerald-700">Il cliente ha aperto il messaggio in app: avviso visto.</p>
                   )}
                 </div>
               )

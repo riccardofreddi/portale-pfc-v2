@@ -204,6 +204,57 @@ export function statoAvvisiPiano(
 }
 
 /**
+ * v4.98 — IL TRADUTTORE DEI MESSAGGI: il registro sveglie (sveglie-registro.ts)
+ * salva esiti in linguaggio di SERVER ("campanella avvisi creata in app",
+ * "push di rete taciuta: sveglia armata dall'app", "il giro tace"): veri ma
+ * incomprensibili all'admin (richiesta dell'utente: "i messaggi in archivio
+ * cliente promemoria sono molto confusionari"). Qui OGNI esito diventa la
+ * frase umana che la finestra "Promemoria scadenza" mostra nella storia.
+ *
+ * Regola di sicurezza: la funzione NON inventa niente. Spezza l'esito sulle
+ * parti (" · "), riconosce i testi NEL CODICE OGGI (testoEsitoPreavviso +
+ * testoEsitoOggi, v4.95-v4.97) e per QUALSIASI pezzo non riconosciuto mostra
+ * il testo originale invariato: gli esiti vecchi del registro (21 giorni di
+ * storia) e i futuri restano sempre leggibili, al peggio come prima.
+ *
+ * Client-safe come tutto pfc-utils: nessun import server, nessun database.
+ */
+export function traduciEsitoSveglia(esito: string): string {
+  if (!esito) return ''
+  return esito
+    .split(' · ')
+    .map((pezzo) => {
+      const p = pezzo.trim()
+      if (!p) return p
+      // Campanelle: i nomi di sistema ("campanella", "quotidiana") diventano "messaggio"
+      if (p === 'campanella avvisi creata in app') return 'messaggio arrivato in app'
+      if (p === 'campanella avvisi già in app') return 'messaggio già arrivato in app'
+      if (p === 'campanella quotidiana creata in app') return 'messaggio del giorno arrivato in app'
+      if (p === 'campanella quotidiana già in app') return 'messaggio del giorno già arrivato in app'
+      // Push di rete dei giorni di piano (g>0)
+      if (p.includes('push di rete')) {
+        if (p.includes('già consegnata') || p.includes('gia consegnata')) return 'avviso già partito in precedenza: nessun avviso doppio'
+        if (p.includes('taciuta')) return 'il telefono aveva già avvisato (sveglia 8:30): nessun avviso doppio'
+        if (p.includes('non consegnata') || p.includes('fallita')) return 'avviso non arrivato: il sistema riproverà'
+        if (p.includes('consegnata')) return 'avviso arrivato sul telefono (app chiusa)'
+      }
+      // Push di riserva del giorno stesso ("Scade OGGI")
+      if (p.includes('push "Scade OGGI"')) {
+        if (p.includes('taciuta')) return 'il telefono aveva già avvisato (sveglia 8:30): nessun avviso doppio'
+        if (p.includes('non consegnata') || p.includes('fallita')) return 'avviso di riserva non arrivato: il sistema riproverà'
+        if (p.includes('consegnata')) return 'avviso di riserva arrivato sul telefono (app chiusa)'
+      }
+      // Push in forma generica (reti future o testi storici)
+      if (p.includes('push') && p.includes('non consegnata')) return 'avviso non arrivato: il sistema riproverà'
+      if (p.includes('push') && p.includes('taciuta')) return 'il telefono aveva già avvisato: nessun avviso doppio'
+      if (p.includes('push') && p.includes('consegnata')) return 'avviso arrivato sul telefono'
+      if (p.includes('email')) return 'email di cortesia inviata'
+      return p // pezzo non riconosciuto: come prima, mai inventare
+    })
+    .join(' · ')
+}
+
+/**
  * v4.93 — LO STATO DELL'AVVISO IN UNA SOLA FUNZIONE, usata identica dalla
  * pillola della LISTA archivio (Gestione Clienti) e dalla finestra
  * "Promemoria scadenza". Prima le due viste avevano logiche separate
@@ -213,40 +264,38 @@ export function statoAvvisiPiano(
  * suonata e la lista non lo sapeva dire. Da qui in poi una sola verita'.
  *
  * Ordine di giudizio (il primo che vale):
- *  1. prova di consegna (pushInviata / allarmeLocaleIl / emailInviata) -> VERDE
- *     "consegnata": l'avviso e' arrivato davvero sul telefono, con la prova.
- *  2. scadenza passata senza prova -> GRIGIO "passata senza conferma"
- *     (lista: niente pillola, la storia e' finita).
- *  3. oggi e' un giorno del piano -> AMBER "sveglia oggi": la sveglia 8:30
- *     e' l'avviso vero, prima o dopo le 8:30 la riga lo dice di conseguenza.
- *  4. tra due giorni del piano -> AMBER "avviso in corso" con la prossima
- *     sveglia.
- *  5. avvio gia' registrato dal check (notificata, fuori dal piano) ->
- *     AMBER "in attesa".
- *  6. futuro prima del primo giorno di piano -> GRIGIO "Non ancora avviata"
+ *  1. campanella aperta dal cliente -> VERDE "Visto dal cliente": la prova
+ *     piu' forte, il cliente ha VISTO l'avviso (vedere batte arrivare).
+ *  2. prova di consegna (pushInviata / allarmeLocaleIl / emailInviata) ->
+ *     VERDE "Avviso arrivato": l'avviso e' arrivato sul telefono, con la
+ *     prova scritta nel database.
+ *  3. scadenza passata senza prova -> GRIGIO "Da controllare" (lista:
+ *     niente pillola, ma la finestra dice cosa fare).
+ *  4. oggi e' un giorno del piano -> AMBER "Avvisi in corso": la sveglia
+ *     8:30 e' l'avviso vero, prima o dopo le 8:30 la riga lo dice.
+ *  5. tra due giorni del piano -> AMBER "Avvisi in corso" con il prossimo
+ *     avviso.
+ *  6. avvio gia' registrato (notificata, fuori dal piano) -> AMBER "Avvisi
+ *     in corso" con il primo avviso che scattera'.
+ *  7. futuro prima del primo giorno di piano -> GRIGIO "In programma"
  *     (lista: niente pillola, come prima della v4.93).
  *
+ * v4.98 — LA VETRINA DIVENTA LEGGIBILE (mossa 1 della semplificazione):
+ * le SETTE etichette tecniche v4.93-v4.95 ("Push consegnata", "Sveglia
+ * arrivata", "Vista in app", "Avvisato via email", "Avviso di oggi: sveglia
+ * 8:30", "Avviso in corso", "In attesa di consegna", "Non ancora avviata",
+ * "Scadenza passata senza conferma") diventano TRE parole che l'admin capisce
+ * in un secondo: "Visto dal cliente" / "Avviso arrivato" / "Avvisi in corso"
+ * + i due grigi "In programma" e "Da controllare". Sparisce anche la frase
+ * "Prova al 100%" (v4.94): il verde DICE la prova con parole normali
+ * ("arrivato", "visto"), l'amber dice cosa succedera' e NON promette nulla
+ * (principio v4.94 intatto: la certezza si legge, non si indovina). Il
+ * registro sveglie e il dettaglio tecnico restano nella storia della
+ * finestra, tradotti da traduciEsitoSveglia.
+ *
  * `riga` e' la UNICA frase sotto la pillola nella finestra: corta di
- * proposito (la v4.93 taglia i paragrafi lunghi). `lista` e' la pillola
- * corta della lista archivio ('' = nessuna pillola).
- *
- * v4.94 — la certezza si legge, non si indovina: OGNI riga non-verde
- * finisce con "Prova al 100%: non ancora" (amber = avviso programmato e,
- * per orologio, gia' scattato — ma la ricevuta non e' ancora scritta nel
- * DB), OGNI riga verde inizia con "Prova al 100%:" (la prova c'e', con la
- * data quando il telefono l'ha confermata). Domanda reale dell'utente
- * dopo la v4.93: "e' sicuro che e' arrivata la notifica? devo essere
- * sicuro al 100 per cento" — la riga "l'avviso vero e' quello" sembrava
- * una ricevuta e non lo era.
- *
- * v4.95 — QUARTA PROVA DI CONSEGNA: la campanella in app. Il flag read
- * della notifica (notifications.read) diventa true SOLO quando il cliente
- * tocca la campanella nell'app (o il pulsante "Segna come letta" della
- * push): e' una prova SCRITTA nel DB che l'avviso e' arrivato e stato
- * VISTO, anche quando push/sveglia/email non hanno niente (il giro tace
- * perche' la sveglia e' armata). Registro sveglie (sveglie-registro.ts)
- * e /scadenza/tutte la calcolano; qui diventa verde "Vista in app",
- * preceduta da push e sveglia, prima dell'email.
+ * proposito. `lista` e' la pillola corta della lista archivio ('' = nessuna
+ * pillola).
  *
  * Torna null solo se la data non e' valida (admin sta scrivendo).
  */
@@ -271,72 +320,74 @@ export function pillolaScadenza(
   const campanella = s.campanellaLetta === true
   const passata = piano.giorniAllaScadenza < 0
   const fmt = (d: Date) => d.toLocaleDateString('it-IT')
-  if (push || sveglia || campanella || email) {
+  if (campanella) {
     return {
       tono: 'verde',
-      lista: '✓ consegnata',
-      etichetta: push
-        ? '✅ Push consegnata'
-        : sveglia
-          ? '✅ Sveglia arrivata'
-          : campanella
-            ? '✅ Vista in app'
-            : '✅ Avvisato via email',
+      lista: '✓ visto dal cliente',
+      etichetta: '✅ Visto dal cliente',
+      riga: 'Il cliente ha aperto il messaggio in app: avviso visto.',
+    }
+  }
+  if (push || sveglia || email) {
+    return {
+      tono: 'verde',
+      lista: '✓ arrivato',
+      etichetta: '✅ Avviso arrivato',
       riga: push
-        ? 'Prova al 100%: la push di riserva è stata consegnata sul telefono del cliente.'
+        ? 'L\'avviso è arrivato sul telefono del cliente (consegna confermata).'
         : sveglia
-          ? `Prova al 100%: la sveglia 8:30 è scattata e il telefono del cliente l'ha confermata${s.allarmeLocaleIl ? ` il ${fmt(new Date(s.allarmeLocaleIl))}` : ''}.`
-          : campanella
-            ? 'Prova al 100%: la campanella in app è stata aperta dal cliente (avviso visto).'
-            : 'Prova al 100%: l\'avviso è partito via email al cliente (nessun canale push).',
+          ? `La sveglia del telefono è scattata${s.allarmeLocaleIl ? ` il ${fmt(new Date(s.allarmeLocaleIl))}` : ''} e ha avvisato il cliente.`
+          : 'L\'avviso è partito anche via email al cliente.',
     }
   }
   if (passata) {
     return {
       tono: 'grigio',
       lista: '',
-      etichetta: 'Scadenza passata senza conferma',
-      riga: 'La scadenza è passata e il check non riprova più: il cliente ha comunque la campanella in app.',
+      etichetta: '⚠ Da controllare',
+      riga: 'La scadenza è passata senza prova di consegna: chiedi al cliente di controllare l\'app.',
     }
   }
   if (piano.oggiPiano) {
     const ultimoGiorno = piano.giorniAllaScadenza === 0
     return {
       tono: 'amber',
-      lista: '🔔 sveglia oggi',
-      etichetta: '🔔 Avviso di oggi: sveglia 8:30',
+      lista: '⏳ avvisi in corso',
+      etichetta: '⏳ Avvisi in corso',
       riga: ultimoGiorno
         ? piano.svegliaGiaScattata
-          ? 'Sveglia 8:30 scattata oggi sul telefono (programmata dall\'app). Prova al 100%: non ancora — se il cliente non apre l\'app, alle 10:15 il giro manda la push di riserva.'
-          : 'La sveglia suonerà alle 8:30 (programmata: suona anche a app chiusa). Prova al 100%: non ancora — se serve, alle 10:15 parte la push di riserva.'
+          ? 'Oggi è il giorno della scadenza: la sveglia delle 8:30 è già scattata sul telefono del cliente.'
+          : 'Oggi è il giorno della scadenza: la sveglia suonerà alle 8:30 sul telefono del cliente.'
         : piano.svegliaGiaScattata
-          ? 'Sveglia 8:30 scattata oggi sul telefono (programmata: suona anche a app chiusa). Prova al 100%: non ancora — verde appena il cliente apre l\'app.'
-          : 'La sveglia suonerà alle 8:30 (programmata: suona anche a app chiusa). Prova al 100%: non ancora.',
+          ? 'Oggi è un giorno di avviso: la sveglia delle 8:30 è già scattata sul telefono del cliente.'
+          : 'Oggi è un giorno di avviso: la sveglia suonerà alle 8:30 sul telefono del cliente.',
     }
   }
   const prossima = piano.futuri[0] ?? null
   if (piano.passati.length > 0 && prossima) {
     return {
       tono: 'amber',
-      lista: '🔔 avviso in corso',
-      etichetta: '🔔 Avviso in corso',
-      riga: `La prossima sveglia è il ${fmt(prossima.data)} (${etichettaAnticipo(prossima.g)}). Prova al 100%: non ancora.`,
+      lista: '⏳ avvisi in corso',
+      etichetta: '⏳ Avvisi in corso',
+      riga: `Prossimo avviso: il ${fmt(prossima.data)} (${etichettaAnticipo(prossima.g)}), alle 8:30 sul telefono.`,
     }
   }
   if (s.notificata === true) {
     return {
       tono: 'amber',
-      lista: '⏳ in attesa',
-      etichetta: '⏳ In attesa di consegna',
-      riga: 'Il giro del check ha già registrato l\'avvio (campanella in app). Prova al 100%: non ancora.',
+      lista: '⏳ avvisi in corso',
+      etichetta: '⏳ Avvisi in corso',
+      riga: prossima
+        ? `Il piano avvisi è attivo: il primo avviso scatta il ${fmt(prossima.data)} (${etichettaAnticipo(prossima.g)}), alle 8:30.`
+        : 'Il piano avvisi è attivo: il cliente ha già il messaggio in app.',
     }
   }
   return {
     tono: 'grigio',
     lista: '',
-    etichetta: 'Non ancora avviata',
+    etichetta: 'In programma',
     riga: prossima
-      ? `Il primo avviso (sveglia 8:30) scatta il ${fmt(prossima.data)} (${etichettaAnticipo(prossima.g)}).`
-      : 'La notifica partirà quando la scadenza entra nei giorni di avviso del piano.',
+      ? `Nessun avviso ancora partito: il primo scatta il ${fmt(prossima.data)} (${etichettaAnticipo(prossima.g)}), alle 8:30.`
+      : 'Nessun avviso ancora partito: il primo parte quando la scadenza entra nei giorni di avviso.',
   }
 }
