@@ -25,17 +25,21 @@
  * MINUTI): prima di quell'ora un giro non potrebbe mandare la push di
  * riserva (finestra chiusa) e "brucerebbe" il rimedio del giorno scrivendo
  * il registro senza aver consegnato nulla.
+ *
+ * v4.100 — MOSSA 2: le decisioni del giro vivono nel capo pianoAvvisiDiOggi
+ * (la tabella dei 5 giorni, in scadenza-notify.ts): il giro qui sotto e'
+ * l'esecutore — legge la decisione per ogni scadenza e fa le scritture e
+ * gli invii, con le stesse guardie e gli stessi testi di sempre.
  */
 import { db } from './db'
 import {
   assicuraCampanellaGiornaliera,
   buildScadenzaNotificaText,
-  giorniDiPreavviso,
-  giorniMancanti,
   notifyPreavvisoDiOggi,
   notifyScadenzaDiOggi,
   notifyScadenzaOggi,
   notifyScadenzaImminente,
+  pianoAvvisiDiOggi,
   FINESTRA_PUSH_OGGI_MINUTI,
   oraItaliaMinuti,
 } from './scadenza-notify'
@@ -102,7 +106,8 @@ export type EsitoCheck = {
 }
 
 /**
- * Il giro completo del check: STESSA logica della v4.90, intoccata.
+ * Il giro completo del check (v4.100: STESSA logica della v4.90, le
+ * decisioni ora vivono nel capo pianoAvvisiDiOggi — la tabella dei 5 giorni).
  *  - scadenza di oggi: campanella silenziosa sempre + push "Scade OGGI"
  *    dentro la finestra (dopo le 10:00 italiane) e solo se il telefono non
  *    ha confermato l'allarme locale di oggi (v4.118/v4.87);
@@ -146,12 +151,27 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
   const vociSveglie: VoceDelGiro[] = []
 
   for (const s of scadenze) {
-    const giorni = giorniMancanti(s.dataScadenza, oggi)
-    if (giorni > s.anticipoGiorni) continue // ancora troppo presto
+    // v4.100 — IL CAPO: per questa scadenza, cosa manca di consegnare oggi?
+    // (la tabella dei 5 giorni + le chiavette-flag lette dalla riga)
+    const piano = pianoAvvisiDiOggi(
+      {
+        dataScadenza: s.dataScadenza,
+        anticipoGiorni: s.anticipoGiorni,
+        pagata: s.pagata,
+        notificata: s.notificata === true,
+        pushInviata: s.pushInviata === true,
+        emailInviata: s.emailInviata === true,
+        allarmeLocaleIl: s.allarmeLocaleIl,
+        emailCliente: s.user.email,
+      },
+      oggi,
+    )
+    if (!piano.inFinestra) continue // ancora troppo presto (pagata e passate gia' escluse dalla query)
 
     // v4.118 — GIORNO DELLA SCADENZA: un solo ramo per TUTTE le scadenze
-    // di oggi, con o senza preavviso consegnato.
-    if (giorni === 0) {
+    // di oggi, con o senza preavviso consegnato (v4.100: la condizione la
+    // dice il capo, eGiornoStesso).
+    if (piano.eGiornoStesso) {
       // Campanella silenziosa SEMPRE (una al giorno per file, guardia
       // interna a notifyScadenzaOggi): il giorno resta visibile dentro
       // l'app anche se la push non parte.
@@ -170,11 +190,12 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
       // pushInviata e la guardia confondeva la campanella con la push:
       // chi non aveva ricevuto il preavviso restava SENZA AVVISI il
       // giorno stesso, e una campanella del mattino ammazzava la push.
-      const finestraAperta = oraItaliaMinuti(oggi) >= FINESTRA_PUSH_OGGI_MINUTI
-      const allarmeConfermatoOggi =
-        s.allarmeLocaleIl != null && s.allarmeLocaleIl >= inizioOggi
+      // v4.100 — la decisione la presa il capo: 'riserva-oggi' (finestra
+      // aperta e sveglia non confermata), 'tace-sveglia-confermata' (il
+      // telefono ha confermato l'allarme di oggi, chiavetta 4),
+      // 'fuori-finestra' (e' troppo presto: la sveglia ha il suo spazio).
       let pushOggi: StatoPush = 'none'
-      if (finestraAperta && !allarmeConfermatoOggi) {
+      if (piano.pushDiRete === 'riserva-oggi') {
         const esitoOggi = await notifyScadenzaDiOggi({
           scadenzaId: s.id,
           userId: s.userId,
@@ -188,9 +209,9 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
         pushOggi = esitoOggi.pushSent > 0 ? 'consegnata' : 'fallita'
         if (esitoOggi.pushSent > 0) {
           avvisiOggi++
-          dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni })
+          dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni: piano.g })
         }
-      } else if (allarmeConfermatoOggi) {
+      } else if (piano.pushDiRete === 'tace-sveglia-confermata') {
         pushOggi = 'taciuta-sveglia'
       }
       // v4.95 — voce del registro per la sveglia del giorno stesso + prova
@@ -215,8 +236,10 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
     // il giorno e' uno dei giorni di piano: la push di rete e' arrivata in
     // un giorno di piano precedente, quindi il server tace di proposito
     // (un avviso solo) e la voce del registro dice la verita' completa.
-    if (s.notificata && s.pushInviata) {
-      if (giorniDiPreavviso(s.anticipoGiorni).includes(giorni)) {
+    // v4.100 — la condizione e' la chiavetta 2 letta dal capo
+    // ('gia-consegnata') piu' la chiavetta 1 (notificata), come prima.
+    if (piano.pushDiRete === 'gia-consegnata' && s.notificata) {
+      if (piano.eGiornoDiPiano) {
         // v4.96 — OGNI AVVISO DEL PIANO ARRIVA ANCHE IN CAMPANELLA, anche
         // quando la push di rete e' gia' consegnata (richiesta dell'utente
         // del 20/11/2026): la sveglia del telefono resta l'avviso vero, ma
@@ -236,11 +259,11 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
           titolo: s.titolo,
           dataScadenza: s.dataScadenza,
           anticipo: s.anticipoGiorni,
-          g: giorni,
+          g: piano.g,
           esito: testoEsitoPreavviso({
             campanellaCreata,
             push: 'gia-consegnata',
-            giorni,
+            giorni: piano.g,
             emailInviata: false,
           }),
           letta: await campanellaLetta(s.userId, s.filePath),
@@ -265,7 +288,7 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
 
     notificate++
     pushInviate += pushSent
-    dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni })
+    dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni: piano.g })
 
     // v4.84 — RETE DI SICUREZZA DEL PREAVVISO. Il giorno e' uno dei giorni
     // di preavviso (stessa regola dell'app: anticipo dello studio + tacche
@@ -280,13 +303,11 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
     // Nota: qui pushInviata e' ancora false (la guardia in cima non ha
     // saltato), quindi il blocco gira al massimo fino alla prima push
     // consegnata.
-    const giornoPiano = giorniDiPreavviso(s.anticipoGiorni).includes(giorni)
+    // v4.100 — la decisione la presa il capo ('da-inviare': giorno di
+    // piano, push di rete mai consegnata, finestra aperta). La guardia
+    // sveglia-armata resta dentro notifyPreavvisoDiOggi (chiavetta 7).
     let esitoPre: Awaited<ReturnType<typeof notifyPreavvisoDiOggi>> | null = null
-    if (
-      !s.pushInviata &&
-      oraItaliaMinuti(oggi) >= FINESTRA_PUSH_OGGI_MINUTI &&
-      giornoPiano
-    ) {
+    if (piano.pushDiRete === 'da-inviare') {
       esitoPre = await notifyPreavvisoDiOggi({
         scadenzaId: s.id,
         userId: s.userId,
@@ -294,21 +315,21 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
         titolo: s.titolo,
         filePath: s.filePath,
         dataScadenza: s.dataScadenza,
-        giorniPrima: giorni,
+        giorniPrima: piano.g,
         createdAt: s.createdAt,
         oggi,
       })
       pushInviate += esitoPre.pushSent
       if (esitoPre.pushSent > 0) {
         preavvisi++
-        dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni })
+        dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni: piano.g })
       }
     }
 
     // v4.95 — voce del registro SOLO per le sveglie del PIANO (i giorni
     // 10/3/1/anticipo, le stesse della sveglia 8:30): i giorni intermedi
     // (es. g=2) non sono sveglie e non entrano nella storia.
-    if (giornoPiano) {
+    if (piano.eGiornoDiPiano) {
       let pushPre: StatoPush = 'none'
       if (esitoPre) {
         pushPre =
@@ -323,11 +344,11 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
         titolo: s.titolo,
         dataScadenza: s.dataScadenza,
         anticipo: s.anticipoGiorni,
-        g: giorni,
+        g: piano.g,
         esito: testoEsitoPreavviso({
           campanellaCreata: campanellaCreata === true,
           push: pushPre,
-          giorni,
+          giorni: piano.g,
           emailInviata: emailSent === true,
         }),
         letta: await campanellaLetta(s.userId, s.filePath),

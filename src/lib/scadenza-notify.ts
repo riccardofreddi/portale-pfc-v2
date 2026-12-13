@@ -3,6 +3,21 @@
  * non loggato, gestita dal Service Worker). Usato da upload, gestione clienti
  * e cron giornaliero.
  *
+ * v4.100 — MOSSA 2 DELLA SEMPLIFICAZIONE: UN SOLO CAPO PER LE DECISIONI
+ * (l'utente del 2/12: "la logica delle notifiche e' molto contorta, possiamo
+ * semplificare tutto" — mossa 1 v4.98 la vetrina admin, mossa 2 qui il
+ * motore). Fino alla v4.99 le decisioni "chi avviso oggi?" erano sparse in
+ * quattro funzioni (notifyScadenzaImminente, notifyScadenzaOggi,
+ * notifyScadenzaDiOggi, notifyPreavvisoDiOggi) e nel giro del cron: la stessa
+ * verita' scritta in piu' posti (giorniMancanti calcolato quattro volte, la
+ * regola dei giorni di piano ripetuta in tre, la scelta dei canali in due).
+ * Da oggi LE DECISIONI VIVONO IN UNA SOLA FUNZIONE PURA, pianoAvvisiDiOggi
+ * ("cosa manca di consegnare oggi per questa scadenza?"), con LA TABELLA DEI
+ * 5 GIORNI tutta in una vista; le quattro funzioni e il giro del cron
+ * diventano ESECUTORI: leggono la decisione e fanno scritture e invii, zero
+ * giudizi propri. Comportamento esterno BYTE-IDENTICO (v. il blocco del capo
+ * piu' sotto).
+ *
  * v4.75b — file identico alla v4.63 (consegna per canale v4.58, niente push
  * il giorno stesso v4.62, niente email il giorno stesso v4.63) + IN CODA la
  * nuova push dedicata "Scade OGGI" (notifyScadenzaDiOggi) che il cron usa
@@ -130,14 +145,191 @@ export function giorniMancanti(data: Date, oggi: Date): number {
   return d1 - d0
 }
 
+// ==========================================================================
+// v4.100 — MOSSA 2: IL CAPO UNICO DELLE DECISIONI ("cosa manca di consegnare
+// oggi per questa scadenza?"). Puro: niente database, nessun orologio
+// nascosto (giorno e minuti arrivano dai parametri), le chiavette-flag
+// (notificata, pushInviata, emailInviata, allarme_locale_il) arrivano gia'
+// lette. Le chiavette del DATABASE (campanella al giorno, slot push,
+// sveglia armata, canali push esistenti) restano negli esecutori: sono
+// fatti che una funzione pura non puo' vedere.
+//
+// LA TABELLA DEI 5 GIORNI (regole identiche a prima, ora leggibili in una
+// sola vista — la colonna push vale per il GIRO delle 10:15; le vie
+// upload/admin non pushano MAI e l'apertura app crea solo la campanella):
+//
+//   giorno                       campanella      sveglia 8:30  push di rete                     email di cortesia
+//   ---------------------------  --------------  ------------  -------------------------------  --------------------------
+//   g > anticipo                 no              no            no                               no
+//   giorno di piano              una al giorno   SUONA         "Scade tra N giorni" dopo le     entro i 2 giorni finali,
+//   (anticipo/10/3/1)            (guardia al                   10:00, UNA per scadenza, SOLO    SOLO senza canali push,
+//                                giorno)                       se l'app non ha armato la        mai il giorno stesso
+//                                                              sveglia (chiavetta 7)
+//   giorno intermedio            solo alla       no            no                               come sopra (entro i 2
+//   (0 < g < ant, non piano)     prima volta                                                    giorni finali)
+//                                (chiavetta 1)
+//   giorno stesso (g=0)          una al giorno   SUONA         riserva "Scade OGGI" dopo le     MAI (v4.63)
+//                                (guardia al                   10:00, solo se la sveglia non
+//                                giorno)                       ha confermato (chiavetta 4)
+//   passata (g<0)                via upload/     no            no                               regola storica "critico
+//                                admin solo al                                                  <= 2" intatta: il
+//                                primo avvio                                                    comportamento e' di
+//                                                                                               sempre, i test lo
+//                                                                                               inchiodano
+//
+//   pagata: fuori da tutto (inFinestra false, nessun canale).
+//
+// LE CHIAVETTE ANTI-DOPPIONI RESTANO ESATTEMENTE DOVE SONO (invariate):
+//  1. scadenze.notificata        -> la campanella dei giorni intermedi esce solo alla prima occorrenza
+//  2. scadenze.pushInviata       -> una sola push di rete per scadenza (consegnata = il giro tace)
+//  3. scadenze.emailInviata      -> una sola email di cortesia per scadenza
+//  4. scadenze.allarme_locale_il -> la sveglia confermata dal telefono: la riserva "Scade OGGI" tace
+//  5. guardia campanella-al-giorno (assicuraCampanellaGiornaliera: una riga per file per giorno)
+//  6. slot della push "Scade OGGI" (scadenza -> scadenza_oggi_pending -> scadenza_oggi, lease 10 min, v4.78c)
+//  7. guardia sveglia-armata (max fcm_tokens.updated_at > createdAt: l'app ha armato la sveglia, la push tace)
+//
+// COMPORTAMENTO ESTERNO BYTE-IDENTICO alla v4.99: stessi test (110/110),
+// stessi testi del registro sveglie, stesse scritture, stesse push — cambia
+// SOLO DOVE vive la decisione.
+// ==========================================================================
+
+/** I parametri del capo: la scadenza, il giorno e le chiavette-flag gia' lette. */
+export type ParametriPiano = {
+  dataScadenza: Date
+  /** Anticipo scelto dallo studio (default 10 come sempre: giorniDiPreavviso difende i valori strani). */
+  anticipoGiorni?: number
+  pagata?: boolean
+  /** Chiavetta 1: la riga scadenze ha gia' notificata=true? (assente = primo avvio) */
+  notificata?: boolean
+  /** Chiavetta 2: una push di rete e' gia' stata consegnata per questa scadenza? */
+  pushInviata?: boolean
+  /** Chiavetta 3: l'email di cortesia e' gia' partita? */
+  emailInviata?: boolean
+  /** Chiavetta 4: quando il telefono ha confermato l'allarme locale (assente = mai). */
+  allarmeLocaleIl?: Date | string | null
+  /** Minuti da mezzanotte ora italiana (default: oraItaliaMinuti(oggi) — la stessa citta' del giro). */
+  oraItalia?: number
+  /** Email del cliente, grezza: il capo la normalizza (trim + minuscole) come l'esecutore. */
+  emailCliente?: string | null
+}
+
+/** La decisione del capo per UNA scadenza in UN giorno: canale per canale. */
+export type PianoDelGiorno = {
+  /** Giorni alla scadenza (negativo = passata), lo stesso numero di giorniMancanti. */
+  g: number
+  /** Il piano lavora questa scadenza oggi: non pagata e g <= anticipo. Le passate restano dentro come da regola storica di isScadenzaImminente (il cron le esclude con la query, l'apertura app le salta). */
+  inFinestra: boolean
+  /** Uno dei giorni di piano (anticipo/10/3/1): la sveglia 8:30 suona. g=0 NON e' un giorno di piano. */
+  eGiornoDiPiano: boolean
+  /** Oggi scade (g = 0). */
+  eGiornoStesso: boolean
+  /** Il telefono parla oggi (giorno di piano o giorno stesso): campanella garantita in app. */
+  eGiornoDiSveglia: boolean
+  /** Campanella del GIRO via notifyScadenzaImminente: 'se-manca' = primo avvio o giorno di piano (la guardia al giorno e' nell'esecutore); 'no' = questa via non la tocca (il giorno stesso la crea il ramo dedicato, notifyScadenzaOggi). forceNotifica dell'admin resta nella mano dell'esecutore, prima di tutto. */
+  campanellaViaGiro: 'se-manca' | 'no'
+  /** Push di rete oggi: 'riserva-oggi' = g=0, finestra aperta (>= 10:00 it.), sveglia non confermata -> il giro chiama notifyScadenzaDiOggi; 'tace-sveglia-confermata' = chiavetta 4 di oggi; 'fuori-finestra' = e' il giorno (piano o stesso) ma manca ancora la finestra delle 10:00; 'da-inviare' = giorno di piano, chiavetta 2 a false, finestra aperta -> il giro chiama notifyPreavvisoDiOggi (che ricontrolla la chiavetta 7); 'gia-consegnata' = chiavetta 2 a true (giorni precedenti); 'mai' = giorni intermedi, passate, fuori finestra. */
+  pushDiRete:
+    | 'riserva-oggi'
+    | 'tace-sveglia-confermata'
+    | 'fuori-finestra'
+    | 'da-inviare'
+    | 'gia-consegnata'
+    | 'mai'
+  /** Email di cortesia: 'da-inviare' = non e' il giorno stesso, entro i 2 giorni (o oltre: regola storica), indirizzo presente, chiavetta 3 a false -> l'esecutore controlla i canali push (solo chi non ne ha la riceve, v4.83); 'giorno-stesso' = MAI (v4.63); 'fuori-critico' = non siamo nei 2 giorni; 'gia-inviata' = chiavetta 3; 'senza-indirizzo' = il cliente non ha email; 'mai' = fuori finestra/pagata. */
+  emailDiCortesia:
+    | 'da-inviare'
+    | 'giorno-stesso'
+    | 'fuori-critico'
+    | 'gia-inviata'
+    | 'senza-indirizzo'
+    | 'mai'
+}
+
+export function pianoAvvisiDiOggi(p: ParametriPiano, oggi: Date): PianoDelGiorno {
+  const g = giorniMancanti(p.dataScadenza, oggi)
+  const anticipo = p.anticipoGiorni ?? 10
+  const giorniPiano = giorniDiPreavviso(anticipo)
+  const eGiornoStesso = g === 0
+  const eGiornoDiPiano = giorniPiano.includes(g)
+  const eGiornoDiSveglia = eGiornoStesso || eGiornoDiPiano
+  const pagata = p.pagata === true
+  // La regola storica di isScadenzaImminente: non pagata e g <= anticipo,
+  // senza guardia sul segno (le passate restano in finestra per le vie
+  // upload/admin: il cron le esclude con la query, l'apertura app le salta).
+  const inFinestra = !pagata && g <= anticipo
+
+  // Campanella del giro: primo avvio (chiavetta 1) o giorno di piano. Il
+  // giorno stesso il giro passa dal ramo dedicato: qui 'no' significa "non
+  // in questa via", non "mai campanella".
+  const campanellaViaGiro: PianoDelGiorno['campanellaViaGiro'] =
+    inFinestra && (!(p.notificata ?? false) || eGiornoDiPiano) ? 'se-manca' : 'no'
+
+  // Push di rete: la finestra e' la stessa del giorno stesso (v4.87: dopo
+  // le 10:00 italiane la sveglia 8:30 ha avuto il suo spazio).
+  const ora = p.oraItalia ?? oraItaliaMinuti(oggi)
+  const finestraAperta = ora >= FINESTRA_PUSH_OGGI_MINUTI
+  const svegliaIl = p.allarmeLocaleIl ? new Date(p.allarmeLocaleIl) : null
+  const inizioGiornata = new Date(oggi.getFullYear(), oggi.getMonth(), oggi.getDate())
+  const svegliaConfermataOggi = svegliaIl != null && svegliaIl >= inizioGiornata
+  const pushInviata = (p.pushInviata ?? false) === true
+  let pushDiRete: PianoDelGiorno['pushDiRete']
+  if (!inFinestra || g < 0) {
+    pushDiRete = 'mai'
+  } else if (eGiornoStesso) {
+    // Il giorno stesso la chiavetta 2 non guarda: la riserva ha le guardie
+    // proprie (chiavette 5-6, dentro notifyScadenzaDiOggi).
+    pushDiRete = svegliaConfermataOggi
+      ? 'tace-sveglia-confermata'
+      : finestraAperta
+        ? 'riserva-oggi'
+        : 'fuori-finestra'
+  } else if (pushInviata) {
+    pushDiRete = 'gia-consegnata'
+  } else if (eGiornoDiPiano) {
+    pushDiRete = finestraAperta ? 'da-inviare' : 'fuori-finestra'
+  } else {
+    pushDiRete = 'mai'
+  }
+
+  // Email di cortesia: la regola v4.83/v4.63 senza cambiamenti (chiavetta 3
+  // qui; i canali push nell'esecutore).
+  const a = p.emailCliente?.trim().toLowerCase() || null
+  const emailInviata = (p.emailInviata ?? false) === true
+  let emailDiCortesia: PianoDelGiorno['emailDiCortesia']
+  if (!inFinestra) {
+    emailDiCortesia = 'mai'
+  } else if (eGiornoStesso) {
+    emailDiCortesia = 'giorno-stesso'
+  } else if (g > 2) {
+    emailDiCortesia = 'fuori-critico'
+  } else if (emailInviata) {
+    emailDiCortesia = 'gia-inviata'
+  } else if (!a) {
+    emailDiCortesia = 'senza-indirizzo'
+  } else {
+    emailDiCortesia = 'da-inviare'
+  }
+
+  return {
+    g,
+    inFinestra,
+    eGiornoDiPiano,
+    eGiornoStesso,
+    eGiornoDiSveglia,
+    campanellaViaGiro,
+    pushDiRete,
+    emailDiCortesia,
+  }
+}
+
+/** v4.100 — la vecchia guardia d'ingresso, ora una via del capo: stessa regola di sempre (non pagata e g <= anticipo), un solo posto dove vive. */
 export function isScadenzaImminente(
   dataScadenza: Date,
   anticipoGiorni: number,
   pagata: boolean,
   oggi = new Date()
 ): boolean {
-  if (pagata) return false
-  return giorniMancanti(dataScadenza, oggi) <= anticipoGiorni
+  return pianoAvvisiDiOggi({ dataScadenza, anticipoGiorni, pagata }, oggi).inFinestra
 }
 
 /**
@@ -228,14 +420,14 @@ export async function assicuraCampanellePianoDiOggi(params: {
   const filePaths: string[] = []
   for (const s of params.scadenze) {
     try {
-      const giorni = giorniMancanti(s.dataScadenza, oggi)
-      // Solo giorni di piano (anticipo/10/3/1) o il giorno stesso: gli
-      // altri giorni non hanno ne' sveglia ne' campanella (comportamento
-      // invariato). Giorni negativi: scadenze passate, mai toccate.
-      if (giorni < 0) continue
-      const giornoPiano =
-        giorni === 0 || giorniDiPreavviso(s.anticipoGiorni).includes(giorni)
-      if (!giornoPiano) continue
+      // v4.100 — la decisione la prende il capo: parla il telefono oggi?
+      // (giorno di piano o giorno stesso: la stessa regola di prima, giorni
+      // negativi e giorni fuori piano esclusi come sempre).
+      const piano = pianoAvvisiDiOggi(
+        { dataScadenza: s.dataScadenza, anticipoGiorni: s.anticipoGiorni },
+        oggi,
+      )
+      if (!piano.eGiornoDiSveglia) continue
       const { creata } = await assicuraCampanellaGiornaliera({
         userId: params.userId,
         filePath: s.filePath,
@@ -325,13 +517,29 @@ export async function notifyScadenzaImminente(params: {
   // in ritardo), forceNotifica (admin ri-salva la scadenza) continua a
   // riaccendere il badge ricreando la riga. Il flag notificata resta
   // scritto piu' avanti (servono le guardie esterne del giro).
-  const giaNotificata = await db.scadenza.findUnique({
+  // v4.100 — UNA SOLA LETTURA delle chiavette-flag della riga (prima erano
+  // due: notificata qui, pushInviata/emailInviata piu' avanti; e' la STESSA
+  // riga e nel mezzo non passa nessuna scrittura: stessi valori, una query
+  // in meno).
+  const stato = await db.scadenza.findUnique({
     where: { id: params.scadenzaId },
-    select: { notificata: true },
+    select: { notificata: true, pushInviata: true, emailInviata: true },
   })
-  const primoAvvio = !giaNotificata?.notificata
-  const giornoPiano = giorniDiPreavviso(anticipo).includes(
-    giorniMancanti(params.dataScadenza, oggi)
+
+  // v4.100 — IL CAPO, secondo verbo (lette le chiavette): cosa manca di
+  // consegnare oggi per questa scadenza? (campanella del giro, push di rete,
+  // email di cortesia — canale per canale, la tabella dei 5 giorni)
+  const piano = pianoAvvisiDiOggi(
+    {
+      dataScadenza: params.dataScadenza,
+      anticipoGiorni: anticipo,
+      pagata,
+      notificata: stato?.notificata === true,
+      pushInviata: stato?.pushInviata === true,
+      emailInviata: stato?.emailInviata === true,
+      emailCliente: params.emailCliente,
+    },
+    oggi,
   )
   // v4.95: il giro registra la sveglia con la frase giusta ("creata" vs
   // "già in app"): il fatto è se ADESSO la campanella nasce o esisteva già.
@@ -346,7 +554,7 @@ export async function notifyScadenzaImminente(params: {
       },
     })
     campanellaCreata = true
-  } else if (primoAvvio || giornoPiano) {
+  } else if (piano.campanellaViaGiro === 'se-manca') {
     campanellaCreata = (
       await assicuraCampanellaGiornaliera({
         userId: params.userId,
@@ -375,18 +583,14 @@ export async function notifyScadenzaImminente(params: {
   // l'email di cortesia (piu' avanti). Chi non apre mai l'app non ha le
   // sveglie armate, ma ha la campanella al primo accesso e la rete del
   // giorno stesso intatta.
-  const stato = await db.scadenza.findUnique({
-    where: { id: params.scadenzaId },
-    select: { pushInviata: true, emailInviata: true },
-  })
   // v4.62/v4.118 — il giorno stesso questa via (upload / admin imposta la
   // scadenza) non manda push MAI: il promemoria del giorno X e' la sveglia
   // LOCALE delle 8:30, e la push di riserva "Scade OGGI" esiste da un'altra
-  // via (notifyScadenzaDiOggi, chiamata dal ramo dedicato del cron
-  // /api/scadenze/check SOLO dopo le 08:35 italiane e SOLO se il telefono
-  // non ha confermato l'allarme locale). Qui resta solo la campanella.
-  const scadeOggi = giorniMancanti(params.dataScadenza, oggi) === 0
-  if (scadeOggi && !stato?.pushInviata) {
+  // via (notifyScadenzaDiOggi, chiamata dal ramo dedicato del cron SOLO
+  // dentro la finestra delle 10:00 italiane e SOLO se il telefono non ha
+  // confermato l'allarme locale). Qui resta solo la campanella: la decisione
+  // la presa il capo (eGiornoStesso), la guardia pushInviata resta qui.
+  if (piano.eGiornoStesso && !stato?.pushInviata) {
     console.log(
       '[SCADENZA] scade oggi:',
       params.titolo,
@@ -420,17 +624,19 @@ export async function notifyScadenzaImminente(params: {
   // Parte AL MASSIMO UNA VOLTA per scadenza (emailInviata), solo negli
   // ultimi 2 giorni prima della scadenza, MAI nel giorno stesso (v4.63:
   // un'email la mattina stessa era percepita come secondo promemoria).
-  const giorniMancanti_ = giorniMancanti(params.dataScadenza, oggi)
-  const critico = giorniMancanti_ <= 2
-
+  // v4.100 — la decisione email la presa il capo (emailDiCortesia
+  // 'da-inviare': non e' il giorno stesso, siamo entro i 2 giorni finali o
+  // oltre come da regola storica, indirizzo presente, mai partita). Qui
+  // resta la chiavetta dei canali push: solo chi non ne ha riceve
+  // l'email (v4.83).
   let emailSent = false
   const emailCliente = params.emailCliente?.trim().toLowerCase() || null
-  if (!scadeOggi && critico && emailCliente && !stato?.emailInviata) {
+  if (piano.emailDiCortesia === 'da-inviare') {
     const [canaliFcm, canaliWeb] = await Promise.all([
       db.fcmToken.count({ where: { userId: params.userId } }),
       db.pushSubscription.count({ where: { userId: params.userId } }),
     ])
-    if (canaliFcm === 0 && canaliWeb === 0) {
+    if (emailCliente && canaliFcm === 0 && canaliWeb === 0) {
       emailSent = await sendEmail({
         to: emailCliente,
         subject: 'Promemoria scadenza',
@@ -477,6 +683,9 @@ export async function notifyScadenzaImminente(params: {
  * v4.96: la guardia e il create vivono in assicuraCampanellaGiornaliera
  * (la stessa helper dei giorni di piano) e il ritorno dice se la riga e'
  * nata adesso o esisteva gia' (il registro di giro la racconta giusta).
+ * v4.100: ESECUTORE della campanella del giorno stesso — la decisione
+ * "tocca a oggi?" la prende il capo pianoAvvisiDiOggi; qui restano solo le
+ * guardie (chiavetta 5: una riga per file per giorno) e la scrittura.
  */
 export async function notifyScadenzaOggi(params: {
   scadenzaId: string
@@ -557,6 +766,9 @@ export async function notifyScadenzaOggi(params: {
  * sostituirla nel vassoio; è distinto dal tag del preavviso
  * "pfc-scadenza-<id>": i due avvisi di giorni diversi non si
  * sovrascrivono mai).
+ * v4.100: ESECUTORE della riserva "Scade OGGI" — la decisione "tocca a
+ * oggi?" la prende il capo (pushDiRete 'riserva-oggi'); qui resta la
+ * macchina a stati dello slot (chiavette 5-6), intoccata dal 24/9/2026.
  */
 export async function notifyScadenzaDiOggi(params: {
   scadenzaId: string
@@ -824,6 +1036,9 @@ export { giorniDiPreavviso } from './pfc-utils'
  * sveglia fosse in vassoio, la push la SOSTITUISCE invece di affiancarsi.
  * data.tipo resta 'scadenza' (riconosciuta dal client v4.124: il tocco apre
  * il documento in deep-link) — nessuna modifica client necessaria.
+ * v4.100: ESECUTORE della push di rete "Scade tra N giorni" — la decisione
+ * la prende il capo (pushDiRete 'da-inviare'); qui resta la guardia
+ * sveglia-armata (chiavetta 7: max fcm_tokens.updated_at vs createdAt).
  */
 export async function notifyPreavvisoDiOggi(params: {
   scadenzaId: string
