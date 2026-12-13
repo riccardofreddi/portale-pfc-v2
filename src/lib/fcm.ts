@@ -8,6 +8,12 @@
  */
 
 import { db } from './db'
+// v4.99: il canale Android di ogni push si sceglie PER TELEFONO, dal
+// campo "device" annotato alla registrazione (vedi fcm-canali.ts).
+import {
+  canalePushPerDispositivo,
+  CANALE_PUSH_AVVISI_V3,
+} from './fcm-canali'
 
 // ---------------------------------------------------------------------------
 // Inizializzazione lazy di firebase-admin. Avviene solo al primo uso e solo se
@@ -84,17 +90,35 @@ export async function sendFcmToUser(
   const mod = loadFcm()
   if (!mod.enabled) return 0
 
-  const tokens = await getUserFcmTokens(userId)
-  if (tokens.length === 0) return 0
+  // v4.99: prima qui si prendevano i soli token e il canale Android era
+  // UNO fisso per tutti ('pfc-alerts-v2'): su un telefono dove quel canale
+  // e' nato congelato diverso ogni push arrivava muta o non compariva
+  // (caso reale 13/12: "notifica di prova" in Impostazioni senza effetto,
+  // mentre la Prova suono locale suonava). ORA ogni telefono porta il
+  // PROPRIO canale, dichiarato alla registrazione e annotato nel campo
+  // "device" ('Android/av3'): canale nuovo per i telefoni aggiornati,
+  // canale di sempre per tutti gli altri (vedi fcm-canali.ts).
+  const righe = await db.fcmToken.findMany({
+    where: { userId },
+    select: { token: true, device: true },
+  })
+  if (righe.length === 0) return 0
+  const destinazioni = righe.map((r) => ({
+    token: r.token,
+    canale: canalePushPerDispositivo(r.device),
+  }))
+  const suCanaleNuovo = destinazioni.filter(
+    (d) => d.canale === CANALE_PUSH_AVVISI_V3,
+  ).length
 
   const messaging = await mod.messaging()
   if (!messaging) return 0
 
   try {
     const results = await Promise.allSettled(
-      tokens.map((token) =>
+      destinazioni.map((dest) =>
         messaging.send({
-          token,
+          token: dest.token,
           notification: {
             title: payload.title,
             body: payload.body,
@@ -113,7 +137,10 @@ export async function sendFcmToUser(
           android: {
             priority: 'high',
             notification: {
-              channelId: 'pfc-alerts-v2',
+              // v4.99: canale PER TELEFONO (dichiarato alla registrazione):
+              // e' il canale che QUESTO telefono sa suonare. Prima era
+              // 'pfc-alerts-v2' fisso per tutti.
+              channelId: dest.canale,
               // v4.80: icona e colore ESPLICITI in ogni push. A app CHIUSA
               // la notifica la disegna Google Play services, che legge i
               // meta-data del manifest (v4.119): mettendoli anche qui,
@@ -162,7 +189,7 @@ export async function sendFcmToUser(
         const code = (r.reason as { code?: string })?.code
         // messaging/registration-token-not-registered => device disinstallato/revocato
         if (code === 'messaging/registration-token-not-registered') {
-          stale.push(tokens[i])
+          stale.push(destinazioni[i].token)
         } else {
           console.error('[FCM] Invio fallito per token', i, '-', code)
         }
@@ -175,7 +202,13 @@ export async function sendFcmToUser(
         .catch(() => {})
     }
 
-    console.log(`[FCM] inviati ${success}/${tokens.length} a userId ${userId}`)
+    // v4.99: il conto dei canali in log rende verificabile il cambio:
+    // un giro con v3>0 dice che i telefoni aggiornati sono serviti sul
+    // canale nuovo. I telefoni vecchi restano invisibili a questo cambiamento.
+    console.log(
+      `[FCM] inviati ${success}/${destinazioni.length} a userId ${userId} ` +
+        `(canale v3: ${suCanaleNuovo}, v2: ${destinazioni.length - suCanaleNuovo})`,
+    )
     return success
   } catch (err) {
     console.error('[FCM] errore invio:', err)

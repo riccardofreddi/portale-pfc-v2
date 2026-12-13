@@ -1,7 +1,13 @@
 /**
  * POST /api/push/fcm
- *   body: { token, device? }
+ *   body: { token, device?, canaleAvvisi? }
  *   - Registra (o aggiorna) un token FCM per l'utente loggato (app nativa v3).
+ *   - v4.99: l'app aggiornata dichiara in "canaleAvvisi" il canale Android
+ *     che ha creato ('pfc-alerts-v3'); il server lo annota nel campo gia'
+ *     esistente "device" ('Android/av3', fcm-canali.ts) SENZA toccare lo
+ *     schema del database: da quel momento ogni push FCM per questo
+ *     telefono (di prova e vere) parte sul canale che sa suonare. Valori
+ *     estranei o assenti (telefoni vecchi) = dispositivo come sempre.
  *
  * DELETE /api/push/fcm
  *   body: { token }
@@ -13,6 +19,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { getSession } from '@/lib/auth'
+import { dispositivoConCanale } from '@/lib/fcm-canali'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -27,6 +34,11 @@ export async function POST(req: NextRequest) {
     const body = await req.json()
     const token: string | undefined = body?.token
     const device: string | undefined = body?.device
+    // v4.99: la dichiarazione del canale dell'app aggiornata (vedi header).
+    // unknown di proposito: dispositivoConCanale accetta qualunque cosa e
+    // annotta il segno SOLO per il valore esatto 'pfc-alerts-v3'.
+    const canaleAvvisi: unknown = body?.canaleAvvisi
+    const deviceFinale = dispositivoConCanale(device, canaleAvvisi)
 
     if (!token) {
       return NextResponse.json({ error: 'token obbligatorio' }, { status: 400 })
@@ -42,8 +54,8 @@ export async function POST(req: NextRequest) {
 
     await db.fcmToken.upsert({
       where: { token },
-      create: { token, device: device ?? null, userId: user.id },
-      update: { device: device ?? null, userId: user.id },
+      create: { token, device: deviceFinale, userId: user.id },
+      update: { device: deviceFinale, userId: user.id },
     })
 
     return NextResponse.json({ ok: true })
