@@ -27,6 +27,7 @@ import {
   testoEsitoPreavviso,
   testoEsitoOggi,
   segnaCampanellaLettaNelRegistro,
+  pushPreavvisoConsegnataOggi,
   CHIAVE_SVEGLIE,
   GIORNI_CONSERVAZIONE,
   type RegistroSveglie,
@@ -38,6 +39,7 @@ jest.mock('../src/lib/push', () => require('./mocks/push'))
 jest.mock('../src/lib/email', () => require('./mocks/email'))
 
 const FP = 'Documenti/2026/Contratti/glifato.pdf'
+const FP2 = 'Documenti/2026/Contratti/altro.pdf'
 
 // Il giro gira il 26/10/2026 ore 10:30 italiane (= 09:30 UTC: dopo il cambio
 // ora solare del 25/10 l'Italia e' UTC+1, come nelle suite del check).
@@ -87,9 +89,9 @@ beforeEach(() => {
     pushInviata: false,
     emailInviata: false,
   })
-  ;(db.fcmToken.findFirst as jest.Mock).mockResolvedValue({
-    updatedAt: new Date('2026-10-20T00:00:00Z'), // app aperta DOPO la creazione: sveglia armata
-  })
+  // v4.134: la guardia "sveglia armata" (max fcm_tokens.updated_at) NON
+  // esiste piu' — la push di rete tace solo sulla conferma del telefono
+  // (allarme_locale_il), quindi il mock del token non serve piu' qui.
   ;(sendPushToUserCanali as jest.Mock).mockResolvedValue({ fcm: 1, web: 0 })
 })
 
@@ -129,7 +131,7 @@ describe('funzioni pure — la forma del registro', () => {
     expect(gia).toBe('campanella avvisi già in app')
     expect(testoEsitoPreavviso({ campanellaCreata: true, push: 'consegnata', giorni: 3, emailInviata: false })).toContain('push di rete "Scade tra 3 giorni" consegnata')
     expect(testoEsitoPreavviso({ campanellaCreata: false, push: 'gia-consegnata', giorni: 1, emailInviata: false })).toContain('push di rete già consegnata in un giro precedente: il giro tace')
-    expect(testoEsitoPreavviso({ campanellaCreata: true, push: 'taciuta-sveglia', giorni: 3, emailInviata: false })).toContain('push di rete taciuta: sveglia armata')
+    expect(testoEsitoPreavviso({ campanellaCreata: true, push: 'taciuta-sveglia', giorni: 3, emailInviata: false })).toContain('push di rete taciuta: sveglia confermata dal telefono')
     expect(testoEsitoPreavviso({ campanellaCreata: true, push: 'fallita', giorni: 3, emailInviata: false })).toContain('non consegnata: il giro riprova')
     expect(testoEsitoPreavviso({ campanellaCreata: true, push: 'none', giorni: 3, emailInviata: true })).toContain('email di cortesia inviata')
   })
@@ -187,12 +189,83 @@ describe('funzioni pure — la forma del registro', () => {
     expect(reg[FP].letta).toBe(true)
     expect(Object.keys(reg[FP].voci).sort()).toEqual(['0', '3'])
   })
+
+  // v4.134 — IL CAMPO PUSH DEL REGISTRO: la prova strutturata che la lista
+  // scadenze espone all'app (preavvisoConsegnatoOggi) per tacitare il
+  // recupero locale dopo una push di rete consegnata.
+  test('unisciVoci v4.134: la push consegnata RESTA per tutto il giorno anche quando i giri dopo la raccontano "già consegnata" (sticky)', () => {
+    const oggi = new Date('2026-10-26T09:30:00Z')
+    // primo giro 10:05: push consegnata
+    let reg = unisciVoci({}, [
+      { filePath: FP, titolo: 'Glifato', dataScadenza: oggi, anticipo: 3, g: 3, esito: 'push consegnata', letta: false, push: 'consegnata' },
+    ])
+    expect(reg[FP].voci['3'].push).toBe('consegnata')
+    // secondo giro 10:15: porta gia-consegnata (flag pushInviata scritta)
+    reg = unisciVoci(reg, [
+      { filePath: FP, titolo: 'Glifato', dataScadenza: oggi, anticipo: 3, g: 3, esito: 'il giro tace', letta: false, push: 'gia-consegnata' },
+    ])
+    // il testo segue l'ultimo giro, ma la PROVA della consegna resta
+    expect(reg[FP].voci['3'].esito).toBe('il giro tace')
+    expect(reg[FP].voci['3'].push).toBe('consegnata')
+  })
+
+  test('unisciVoci v4.134: gli stati non consegnata seguono l\'ultimo giro (taciuta -> fallita), e le voci senza push non inventano niente', () => {
+    const oggi = new Date('2026-10-26T09:30:00Z')
+    let reg = unisciVoci({}, [
+      { filePath: FP, titolo: 'Glifato', dataScadenza: oggi, anticipo: 3, g: 3, esito: 'taciuta', letta: false, push: 'taciuta-sveglia' },
+    ])
+    expect(reg[FP].voci['3'].push).toBe('taciuta-sveglia')
+    reg = unisciVoci(reg, [
+      { filePath: FP, titolo: 'Glifato', dataScadenza: oggi, anticipo: 3, g: 3, esito: 'fallita', letta: false, push: 'fallita' },
+    ])
+    expect(reg[FP].voci['3'].push).toBe('fallita')
+    // voce senza campo push (giro vecchio o ramo senza rete): nessun
+    // campo inventato nel registro
+    reg = unisciVoci(reg, [
+      { filePath: FP2, titolo: 'Altro', dataScadenza: oggi, anticipo: 3, g: 1, esito: 'solo campanella', letta: false },
+    ])
+    expect(reg[FP2].voci['1'].push).toBeUndefined()
+  })
+
+  test('pushPreavvisoConsegnataOggi: vera solo con push consegnata di OGGI, falsa per storia vecchia, altri stati e giorni diversi', () => {
+    const inizioOggi = new Date('2026-10-26T00:00:00Z')
+    const reg: RegistroSveglie = {
+      [FP]: {
+        t: 'Glifato',
+        sc: '2026-10-29T00:00:00Z',
+        ant: 3,
+        letta: false,
+        voci: {
+          // consegnata OGGI alle 09:15 UTC (10:15 it.): copre
+          '3': { il: '2026-10-26T09:15:00Z', esito: 'push consegnata', push: 'consegnata' },
+          // consegnata IERI: storia, non copre oggi (g=1 è il giorno di oggi)
+          '1': { il: '2026-10-25T09:15:00Z', esito: 'push consegnata ieri', push: 'consegnata' },
+          // taciuta oggi: il telefono aveva avvisato, ma NON è una consegna di rete
+          '2': { il: '2026-10-26T09:15:00Z', esito: 'taciuta', push: 'taciuta-sveglia' },
+        },
+      },
+    }
+    expect(pushPreavvisoConsegnataOggi(reg, FP, 3, inizioOggi)).toBe(true)
+    expect(pushPreavvisoConsegnataOggi(reg, FP, 1, inizioOggi)).toBe(false)
+    expect(pushPreavvisoConsegnataOggi(reg, FP, 2, inizioOggi)).toBe(false)
+    // giorno senza voce / file senza voce / registro corrotto
+    expect(pushPreavvisoConsegnataOggi(reg, FP, 0, inizioOggi)).toBe(false)
+    expect(pushPreavvisoConsegnataOggi(reg, 'assente.pdf', 3, inizioOggi)).toBe(false)
+    expect(pushPreavvisoConsegnataOggi({}, FP, 3, inizioOggi)).toBe(false)
+  })
 })
 
 describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', () => {
-  test('giorno di piano (g=3): voce "3 giorni prima" con campanella creata + push taciuta (sveglia armata) e contatore sveglie:1', async () => {
+  test('giorno di piano (g=3) con la sveglia CONFERMATA dal telefono: voce "3 giorni prima" con campanella creata + push taciuta e contatore sveglie:1', async () => {
     jest.useFakeTimers().setSystemTime(ADESSO)
-    righeGiroEScadenzaPrune([scadenzaDiPiano], [])
+    // v4.134: il telefono ha confermato l'avviso di piano di oggi
+    // (recupero o tocco del preallarme: scadenze-locali.ts) — la push di
+    // rete tace e la voce lo racconta col testo nuovo.
+    const confermata = {
+      ...scadenzaDiPiano,
+      allarmeLocaleIl: new Date('2026-10-26T07:35:00Z'), // 08:35 it. di oggi
+    }
+    righeGiroEScadenzaPrune([confermata], [])
     await eseguiCheckScadenze('test')
 
     const valore = upsertSveglie()
@@ -202,8 +275,10 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     expect(reg[FP].t).toBe('Certificato P.IVA Glifato')
     expect(reg[FP].voci['3']).toBeDefined()
     expect(reg[FP].voci['3'].esito).toContain('campanella avvisi creata in app')
-    expect(reg[FP].voci['3'].esito).toContain('push di rete taciuta: sveglia armata')
+    expect(reg[FP].voci['3'].esito).toContain('push di rete taciuta: sveglia confermata dal telefono')
+    expect(reg[FP].voci['3'].push).toBe('taciuta-sveglia')
     expect(reg[FP].letta).toBe(false)
+    expect(sendPushToUserCanali).not.toHaveBeenCalled()
 
     // il registro di giro porta il contatore delle sveglie registrate
     const giro = (db.systemSetting.upsert as jest.Mock).mock.calls
@@ -212,6 +287,25 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     expect(giro.update.value).toContain('sveglie:1')
     // e il giro ha creato la campanella in app (fatto del server)
     expect(db.notification.create).toHaveBeenCalled()
+  })
+
+  test('giorno di piano (g=3) SENZA conferma (v4.134, il caso del 21/12): la push di rete parte e la voce porta push "consegnata"', async () => {
+    jest.useFakeTimers().setSystemTime(ADESSO)
+    // sveglia armata ma il telefono non ha detto niente (app mai aperta
+    // oggi, allarme perso/rimandato): la rete di sicurezza v4.134 parte.
+    righeGiroEScadenzaPrune([{ ...scadenzaDiPiano, allarmeLocaleIl: null }], [])
+    await eseguiCheckScadenze('test')
+
+    const reg = leggiRegistro(upsertSveglie())
+    expect(reg[FP].voci['3'].esito).toContain('push di rete "Scade tra 3 giorni" consegnata')
+    expect(reg[FP].voci['3'].push).toBe('consegnata')
+    expect(sendPushToUserCanali).toHaveBeenCalledTimes(1)
+    // la flag pushInviata e' scritta: dal giro dopo la porta
+    // "gia-consegnata" salta tutto (una sola push di rete per scadenza)
+    expect(db.scadenza.update).toHaveBeenCalledWith({
+      where: { id: 's1' },
+      data: { pushInviata: true },
+    })
   })
 
   test('giorno stesso (g=0): voce "giorno stesso" con campanella quotidiana creata + push "Scade OGGI" consegnata', async () => {
@@ -332,12 +426,13 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     expect(reg[FP].voci['1'].esito).toContain('push di rete già consegnata in un giro precedente: il giro tace')
   })
 
-  test('giorno di piano con sveglia armata ma push mai consegnata (g=3, caso Glifato 19/11): campanella del giorno creata (prima non nasceva)', async () => {
+  test('giorno di piano con la sveglia CONFERMATA ma push mai consegnata (g=3, caso Glifato 19/11): campanella del giorno creata (prima non nasceva)', async () => {
     jest.useFakeTimers().setSystemTime(ADESSO)
     const g3 = {
       ...scadenzaDiPiano,
       notificata: true, // il piano e' partito giorni prima (es. primo avvio g=10)
-      pushInviata: false, // la push di rete non e' mai stata consegnata (sveglia armata)
+      pushInviata: false, // la push di rete non e' mai stata consegnata
+      allarmeLocaleIl: new Date('2026-10-26T07:35:00Z'), // v4.134: confermata oggi
     }
     righeGiroEScadenzaPrune([g3], [])
     await eseguiCheckScadenze('test')
@@ -347,7 +442,7 @@ describe('il giro scrive il registro — integrazione con eseguiCheckScadenze', 
     expect(db.notification.create).toHaveBeenCalledTimes(1)
     const reg = leggiRegistro(upsertSveglie())
     expect(reg[FP].voci['3'].esito).toContain('campanella avvisi creata in app')
-    expect(reg[FP].voci['3'].esito).toContain('push di rete taciuta: sveglia armata')
+    expect(reg[FP].voci['3'].esito).toContain('push di rete taciuta: sveglia confermata dal telefono')
   })
 
   test('UNA campanella al giorno per file: il secondo giro dello stesso giorno non duplica (voce "gi\u00e0 in app")', async () => {

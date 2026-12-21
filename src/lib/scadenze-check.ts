@@ -151,6 +151,15 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
   const vociSveglie: VoceDelGiro[] = []
 
   for (const s of scadenze) {
+    // v4.134 — allarmeConfermatoOggi viene calcolato UNA volta qui: il capo
+    // lo usa per il giorno stesso (chiavetta 4) e la rete di sicurezza dei
+    // giorni di piano (notifyPreavvisoDiOggi) per la SUA guardia nuova:
+    // "sveglia confermata dal telefono" al posto di "sveglia armata" (il
+    // caso reale del 21/12/2026: sveglia delle 8:30 arrivata alle 10:50, il
+    // server taceva perche' l'app era stata aperta DOPO la creazione —
+    // armata, ma non erogata). La conferma e' la prova che l'avviso e'
+    // ARRIVATO; l'armatura non era nessuna prova.
+    const allarmeConfermatoOggi = s.allarmeLocaleIl != null && s.allarmeLocaleIl >= inizioOggi
     // v4.100 — IL CAPO: per questa scadenza, cosa manca di consegnare oggi?
     // (la tabella dei 5 giorni + le chiavette-flag lette dalla riga)
     const piano = pianoAvvisiDiOggi(
@@ -225,6 +234,9 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
         anticipo: s.anticipoGiorni,
         g: 0,
         esito: testoEsitoOggi(pushOggi, campanellaOggi.campanellaCreata),
+        // v4.134 — la push della voce in forma strutturata: la lista scadenze
+        // legge il registro e dice all'app "la riserva di oggi e' arrivata".
+        push: pushOggi,
         letta: await campanellaLetta(s.userId, s.filePath),
       })
       continue
@@ -266,6 +278,9 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
             giorni: piano.g,
             emailInviata: false,
           }),
+          // v4.134 — stato strutturato della push (sticky in unisciVoci:
+          // resta 'consegnata' per tutto il giorno, vedi sveglie-registro.ts).
+          push: 'gia-consegnata',
           letta: await campanellaLetta(s.userId, s.filePath),
         })
       }
@@ -290,22 +305,26 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
     pushInviate += pushSent
     dettagli.push({ filePath: s.filePath, titolo: s.titolo, giorni: piano.g })
 
-    // v4.84 — RETE DI SICUREZZA DEL PREAVVISO. Il giorno e' uno dei giorni
-    // di preavviso (stessa regola dell'app: anticipo dello studio + tacche
-    // fisse 10/3/1) e siamo dopo le 10:00 italiane (v4.87): la sveglia
-    // locale delle 08:30 e il giro mattutino hanno avuto il loro spazio.
-    // La push parte SOLO se la sveglia non
-    // puo' esistere (app non riaperta dopo la creazione: guardia dentro
-    // notifyPreavvisoDiOggi sul max fcm_tokens.updated_at) — chi apre
-    // l'app resta sulla sveglia locale, un solo avviso. Una sola push di
-    // preavviso per scadenza: consegnata, pushInviata=true e dal giro
-    // dopo la guardia "notificata && pushInviata" in cima salta tutto.
-    // Nota: qui pushInviata e' ancora false (la guardia in cima non ha
-    // saltato), quindi il blocco gira al massimo fino alla prima push
-    // consegnata.
+    // v4.84 — RETE DI SICUREZZA DEL PREAVVISO (guardia v4.134). Il giorno
+    // e' uno dei giorni di preavviso (stessa regola dell'app: anticipo
+    // dello studio + tacche fisse 10/3/1) e siamo dopo le 10:00 italiane
+    // (v4.87): la sveglia locale delle 08:30 e il giro mattutino hanno
+    // avuto il loro spazio. La push parte SOLO se il telefono NON ha
+    // confermato l'avviso di piano di oggi (allarme_locale_il di oggi:
+    // l'app lo scrive quando il preallarme risulta erogato nel vassoio o
+    // quando il recupero locale lo fa ripartire, v4.134 lato app). Prima
+    // la guardia ragionava sull'armatura (app aperta dopo la creazione) e
+    // una sveglia armata ma NON scattata (Android che la rimanda di ore —
+    // caso 21/12/2026, sveglia arrivata alle 10:50) lasciava il cliente
+    // senza avviso di rete per tutto il giorno. La conferma e' la prova
+    // dell'erogazione: chi l'ha data ha AVUTO l'avviso (push tace), chi no
+    // riceve la rete (al peggio un doppione, principio v4.118). Una sola
+    // push di preavviso per scadenza: consegnata, pushInviata=true e dal
+    // giro dopo la porta "gia-consegnata" salta tutto.
     // v4.100 — la decisione la presa il capo ('da-inviare': giorno di
     // piano, push di rete mai consegnata, finestra aperta). La guardia
-    // sveglia-armata resta dentro notifyPreavvisoDiOggi (chiavetta 7).
+    // sveglia-confermata resta dentro notifyPreavvisoDiOggi (chiavetta
+    // 4/7, v4.134).
     let esitoPre: Awaited<ReturnType<typeof notifyPreavvisoDiOggi>> | null = null
     if (piano.pushDiRete === 'da-inviare') {
       esitoPre = await notifyPreavvisoDiOggi({
@@ -316,7 +335,7 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
         filePath: s.filePath,
         dataScadenza: s.dataScadenza,
         giorniPrima: piano.g,
-        createdAt: s.createdAt,
+        allarmeConfermatoOggi,
         oggi,
       })
       pushInviate += esitoPre.pushSent
@@ -333,7 +352,7 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
       let pushPre: StatoPush = 'none'
       if (esitoPre) {
         pushPre =
-          esitoPre.motivo === 'sveglia-armata'
+          esitoPre.motivo === 'sveglia-confermata'
             ? 'taciuta-sveglia'
             : esitoPre.pushSent > 0
               ? 'consegnata'
@@ -351,6 +370,9 @@ export async function eseguiCheckScadenze(via: string): Promise<EsitoCheck> {
           giorni: piano.g,
           emailInviata: emailSent === true,
         }),
+        // v4.134 — stato strutturato della push di questa sveglia (la lista
+        // scadenze ne deriva preavvisoConsegnatoOggi per l'app).
+        push: pushPre,
         letta: await campanellaLetta(s.userId, s.filePath),
       })
     }

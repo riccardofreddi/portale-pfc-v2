@@ -1,0 +1,69 @@
+# v4.134 — LE CHANCE DI RISERVA DEL CHECK SCADENZE, FINALMENTE NEL REPO.
+#
+# (La v4.86 aveva preparato un workflow come file staccato, mai entrato nel
+#  repo: le chance di riserva sono rimaste sulla carta. Questo workflow le
+#  installa davvero e ne corregge anche gli orari: la vecchia chance 08:30
+#  UTC = 09:30 ora solare italiana cadeva FUORI dalla finestra push, che da
+#  v4.87 apre alle 10:00 italiane — in inverno non poteva mai consegnare la
+#  push di riserva. Queste qui girano DENTRO la finestra tutto l'anno.)
+#
+# IL MOTORE PRIMARIO resta il cron Vercel 09:15 UTC (10:15 ora solare it.,
+# 11:15 legale), dentro vercel.json. Questo workflow aggiunge DUE seconde
+# chance al giorno:
+#   - 09:05 UTC = 10:05 ora solare it. (11:05 legale): entra nella finestra
+#     push 10 minuti prima del cron Vercel: se la sveglia locale delle 08:30
+#     e' stata perduta o rimandata dal telefono (caso reale 21/12/2026:
+#     sveglia arrivata alle 10:50), la rete parte dal giro piu' presto
+#     possibile;
+#   - 09:35 UTC = 10:35 it. solare (11:35 legale): se il giro delle 10:05
+#     e' stato saltato dallo scheduler di GitHub (i cron di Actions possono
+#     ritardare o saltare) e quello Vercel e' morto, questa e' la terza
+#     rete prima dell'auto-guarigione (forseRimedioGiroMancato, che parte
+#     solo quando un admin apre il portale).
+#
+# Perche' doppie chance sono innocue: le guardie del server rendono ogni
+# giro idempotente (lease atomico dello slot push 10 minuti v4.78c, una
+# campanella al giorno per file, flag pushInviata, conferma allarme locale
+# v4.118/v4.134, rete di sicurezza v4.84 con la guardia "sveglia confermata"
+# v4.134) — un avviso solo, mai il doppione sistematico.
+#
+# VISIBILITA': ogni giro lascia nella tab Actions la data e il JSON del
+# check (controllate/notificate/pushInviate/preavvisi/avvisiOggi): la prova
+# quotidiana che il sistema ha girato, senza aprire Vercel. Il bottone
+# "Run workflow" e' la prova a richiesta, in qualunque momento.
+#
+# SETUP (una volta sola): GitHub > Settings > Secrets and variables >
+# Actions > New repository secret > Name: CRON_SECRET, Value: lo stesso
+# valore della variabile CRON_SECRET su Vercel. Senza segreto il giro
+# fallisce in rosso con 401: visibile e innocuo, Vercel continua a coprire.
+
+name: Chance di riserva scadenze
+
+on:
+  schedule:
+    # 09:05 UTC = 10:05 ora solare it. (11:05 legale): dentro la finestra
+    # push (apre alle 10:00 it.) tutto l'anno, 10 minuti prima del cron
+    # Vercel (09:15 UTC).
+    - cron: '5 9 * * *'
+    # 09:35 UTC = 10:35 it. solare (11:35 legale): la rete dopo Vercel.
+    - cron: '35 9 * * *'
+  workflow_dispatch: # bottone "Run workflow" per la prova a richiesta
+
+jobs:
+  chance:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Chiama il check scadenze
+        env:
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$CRON_SECRET" ]; then
+            echo "::error::Segreto CRON_SECRET mancante: Settings > Secrets and variables > Actions > New repository secret"
+            exit 1
+          fi
+          echo "Chance di riserva avviata: $(date -u '+%Y-%m-%d %H:%M UTC')"
+          curl -sS --fail-with-body --max-time 30 -X POST \
+            -H "Authorization: Bearer $CRON_SECRET" \
+            https://portale-pfc-v2.vercel.app/api/scadenze/check
+          echo
+          echo "Esito nel JSON sopra: controllate / notificate / pushInviate / preavvisi / avvisiOggi."

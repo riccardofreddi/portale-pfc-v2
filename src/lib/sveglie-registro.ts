@@ -54,7 +54,7 @@ export const CHIAVE_SVEGLIE = 'sveglie_scadenze'
 /** Quanto tempo resta la storia di una scadenza passata nel registro. */
 export const GIORNI_CONSERVAZIONE = 21
 
-export type VoceSveglia = { il: string; esito: string }
+export type VoceSveglia = { il: string; esito: string; push?: string }
 export type RegistroScadenza = {
   t: string
   sc: string
@@ -74,6 +74,15 @@ export type VoceDelGiro = {
   g: number
   esito: string
   letta: boolean
+  /**
+   * v4.134 — stato della push di rete per QUESTA sveglia, in forma
+   * strutturata accanto al testo: serve alla lista scadenze
+   * (/api/documenti/scadenza/list) per dire all'app "la push di rete di
+   * oggi e' gia' stata consegnata" (campo preavvisoConsegnatoOggi) e
+   * evitare il recupero locale doppio dopo una push arrivata. Il testo
+   * resta la fonte per l'admin; questo campo e' la fonte per la macchina.
+   */
+  push?: StatoPush
 }
 
 /** Stato della push di rete per una sveglia, come lo vede il giro. */
@@ -149,8 +158,14 @@ export function testoEsitoPreavviso(opts: {
     parti.push(`push di rete "Scade tra ${opts.giorni} giorni" consegnata (app chiusa)`)
   if (opts.push === 'gia-consegnata')
     parti.push('push di rete già consegnata in un giro precedente: il giro tace')
+  // v4.134 — "sveglia armata" diventava "sveglia confermata": il telefono
+  // ora dice al server QUANDO l'avviso del piano e' stato erogato (recupero
+  // o tocco, scadenze-locali.ts), e la push di rete tace SOLO su quella
+  // prova. traduciEsitoSveglia (pfc-utils) traduce gia' il testo nuovo:
+  // la frase contiene 'taciuta' come la vecchia, la storia dei 21 giorni
+  // resta leggibile senza toccare il traduttore.
   if (opts.push === 'taciuta-sveglia')
-    parti.push('push di rete taciuta: sveglia armata dall\'app')
+    parti.push('push di rete taciuta: sveglia confermata dal telefono')
   if (opts.push === 'fallita')
     parti.push('push di rete non consegnata: il giro riprova')
   if (opts.emailInviata) parti.push('email di cortesia inviata')
@@ -175,7 +190,20 @@ export function testoEsitoOggi(push: StatoPush, campanellaCreata = true): string
   return parti.join(' · ')
 }
 
-/** Unisce le voci del giro nel registro: meta per file, letta mai falsata a false, voce per g sostituita. */
+/**
+ * Unisce le voci del giro nel registro: meta per file, letta mai falsata a
+ * false, voce per g sostituita.
+ *
+ * v4.134 — LA PUSH 'CONSEGNATA' RESTA PER TUTTO IL GIORNO: dopo una push
+ * di rete accettata, i giri successivi dello stesso giorno prendono la
+ * porta "gia-consegnata" (chiavetta 6, flag pushInviata) e raccontano
+ * "push di rete gia' consegnata in un giro precedente" — senza la regola
+ * sticky il campo push della voce si sarebbe riscritto 'gia-consegnata' e
+ * la lista avrebbe detto all'app "nessuna push oggi", riaccendendo il
+ * recupero locale DOPPIO. Con la regola sticky: 'consegnata' scritta una
+ * volta resta fino a mezzanotte; gli altri stati (taciuta/fallita/none)
+ * continuano a seguire l'ultimo giro, che e' la verita' corrente.
+ */
 export function unisciVoci(reg: RegistroSveglie, voci: VoceDelGiro[]): RegistroSveglie {
   const next: RegistroSveglie = { ...reg }
   for (const v of voci) {
@@ -184,10 +212,45 @@ export function unisciVoci(reg: RegistroSveglie, voci: VoceDelGiro[]): RegistroS
       ? { ...esistente, t: v.titolo, sc: v.dataScadenza.toISOString(), ant: v.anticipo }
       : { t: v.titolo, sc: v.dataScadenza.toISOString(), ant: v.anticipo, letta: false, voci: {} }
     if (v.letta) voce.letta = true // una volta letta resta letta: prova durable
-    voce.voci = { ...voce.voci, [String(v.g)]: { il: new Date().toISOString(), esito: v.esito } }
+    const chiave = String(v.g)
+    const pushPrecedente = voce.voci[chiave]?.push
+    const pushDiOggi =
+      pushPrecedente === 'consegnata' ? 'consegnata' : (v.push ?? pushPrecedente)
+    voce.voci = {
+      ...voce.voci,
+      [chiave]: {
+        il: new Date().toISOString(),
+        esito: v.esito,
+        ...(pushDiOggi ? { push: pushDiOggi } : {}),
+      },
+    }
     next[v.filePath] = voce
   }
   return next
+}
+
+/**
+ * v4.134 — LA PUSH DI RETE "SCADE TRA N GIORNI" DI OGGI E' STATA CONSEGNATA?
+ * Guardia PURA (il registro arriva da fuori): voce (filePath, g) con push
+ * 'consegnata' scritta DOPO l'inizio della giornata del chiamante (le voci
+ * dei giorni prima restano storia, non coprono oggi). La usa la lista
+ * scadenze per il campo preavvisoConsegnatoOggi: l'app, aprendosi DOPO la
+ * push di rete, segna il preallarme come erogato e NON ripete l'avviso
+ * locale di recupero (stesso ruolo di pushInviataOggi per il giorno
+ * stesso, ma per i giorni di piano — il segno qui e' il registro perche'
+ * la push di rete dei giorni di piano non scrive righe in campanella).
+ */
+export function pushPreavvisoConsegnataOggi(
+  reg: RegistroSveglie,
+  filePath: string,
+  giorni: number,
+  inizioOggi: Date
+): boolean {
+  const voce = reg[filePath]
+  const v = voce?.voci?.[String(giorni)]
+  if (!v || v.push !== 'consegnata') return false
+  const il = new Date(v.il)
+  return !isNaN(il.getTime()) && il.getTime() >= inizioOggi.getTime()
 }
 
 /** Il registro dal DB (best-effort: DB irraggiungibile = registro vuoto). */

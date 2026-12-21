@@ -151,8 +151,8 @@ export function giorniMancanti(data: Date, oggi: Date): number {
 // nascosto (giorno e minuti arrivano dai parametri), le chiavette-flag
 // (notificata, pushInviata, emailInviata, allarme_locale_il) arrivano gia'
 // lette. Le chiavette del DATABASE (campanella al giorno, slot push,
-// sveglia armata, canali push esistenti) restano negli esecutori: sono
-// fatti che una funzione pura non puo' vedere.
+// canali push esistenti) restano negli esecutori: sono fatti che una
+// funzione pura non puo' vedere.
 //
 // LA TABELLA DEI 5 GIORNI (regole identiche a prima, ora leggibili in una
 // sola vista — la colonna push vale per il GIRO delle 10:15; le vie
@@ -163,8 +163,9 @@ export function giorniMancanti(data: Date, oggi: Date): number {
 //   g > anticipo                 no              no            no                               no
 //   giorno di piano              una al giorno   SUONA         "Scade tra N giorni" dopo le     entro i 2 giorni finali,
 //   (anticipo/10/3/1)            (guardia al                   10:00, UNA per scadenza, SOLO    SOLO senza canali push,
-//                                giorno)                       se l'app non ha armato la        mai il giorno stesso
-//                                                              sveglia (chiavetta 7)
+//                                giorno)                       se il telefono non ha confermato mai il giorno stesso
+//                                                              la sveglia di oggi (chiavetta 4,
+//                                                              v4.134: prima l'armatura)
 //   giorno intermedio            solo alla       no            no                               come sopra (entro i 2
 //   (0 < g < ant, non piano)     prima volta                                                    giorni finali)
 //                                (chiavetta 1)
@@ -186,11 +187,18 @@ export function giorniMancanti(data: Date, oggi: Date): number {
 //  4. scadenze.allarme_locale_il -> la sveglia confermata dal telefono: la riserva "Scade OGGI" tace
 //  5. guardia campanella-al-giorno (assicuraCampanellaGiornaliera: una riga per file per giorno)
 //  6. slot della push "Scade OGGI" (scadenza -> scadenza_oggi_pending -> scadenza_oggi, lease 10 min, v4.78c)
-//  7. guardia sveglia-armata (max fcm_tokens.updated_at > createdAt: l'app ha armato la sveglia, la push tace)
+//  7. guardia sveglia-confermata dei giorni di piano (v4.134: la stessa chiavetta 4 di oggi fa tacere
+//     anche la push "Scade tra N giorni"; prima l'armatura max fcm_tokens.updated_at > createdAt,
+//     falsa quando Android rimanda la sveglia di ore: caso 21/12/2026 sveglia arrivata alle 10:50)
 //
 // COMPORTAMENTO ESTERNO BYTE-IDENTICO alla v4.99: stessi test (110/110),
 // stessi testi del registro sveglie, stesse scritture, stesse push — cambia
 // SOLO DOVE vive la decisione.
+//
+// v4.134 — CAMBIA UNA DECISIONE: la push di rete dei giorni di piano tace
+// sulla CONFERMA della sveglia di oggi (chiavette 4/7), non sull'armatura:
+// chi non ha avuto l'avviso riceve la rete (il caso reale del 21/12/2026,
+// sveglia delle 8:30 arrivata alle 10:50).
 // ==========================================================================
 
 /** I parametri del capo: la scadenza, il giorno e le chiavette-flag gia' lette. */
@@ -227,7 +235,7 @@ export type PianoDelGiorno = {
   eGiornoDiSveglia: boolean
   /** Campanella del GIRO via notifyScadenzaImminente: 'se-manca' = primo avvio o giorno di piano (la guardia al giorno e' nell'esecutore); 'no' = questa via non la tocca (il giorno stesso la crea il ramo dedicato, notifyScadenzaOggi). forceNotifica dell'admin resta nella mano dell'esecutore, prima di tutto. */
   campanellaViaGiro: 'se-manca' | 'no'
-  /** Push di rete oggi: 'riserva-oggi' = g=0, finestra aperta (>= 10:00 it.), sveglia non confermata -> il giro chiama notifyScadenzaDiOggi; 'tace-sveglia-confermata' = chiavetta 4 di oggi; 'fuori-finestra' = e' il giorno (piano o stesso) ma manca ancora la finestra delle 10:00; 'da-inviare' = giorno di piano, chiavetta 2 a false, finestra aperta -> il giro chiama notifyPreavvisoDiOggi (che ricontrolla la chiavetta 7); 'gia-consegnata' = chiavetta 2 a true (giorni precedenti); 'mai' = giorni intermedi, passate, fuori finestra. */
+  /** Push di rete oggi: 'riserva-oggi' = g=0, finestra aperta (>= 10:00 it.), sveglia non confermata -> il giro chiama notifyScadenzaDiOggi; 'tace-sveglia-confermata' = chiavetta 4 di oggi; 'fuori-finestra' = e' il giorno (piano o stesso) ma manca ancora la finestra delle 10:00; 'da-inviare' = giorno di piano, chiavetta 2 a false, finestra aperta -> il giro chiama notifyPreavvisoDiOggi (che ricontrolla la conferma della sveglia di oggi, chiavetta 7, v4.134); 'gia-consegnata' = chiavetta 2 a true (giorni precedenti); 'mai' = giorni intermedi, passate, fuori finestra. */
   pushDiRete:
     | 'riserva-oggi'
     | 'tace-sveglia-confermata'
@@ -989,7 +997,7 @@ export { giorniDiPreavviso } from './pfc-utils'
 
 /**
  * v4.84 — PUSH "Scade tra N giorni" DEL SERVER: la rete di sicurezza del
- * preavviso per i telefoni che NON possono avere la sveglia locale armata.
+ * preavviso quando il telefono NON ha dato prova di aver avvisato.
  *
  * PERCHE' ESISTE (caso Freddi 9/11/2026): la sveglia locale "Scade tra N
  * giorni" delle 08:30 viene armata SOLAMENTE dalla sync dell'app (a ogni
@@ -997,48 +1005,60 @@ export { giorniDiPreavviso } from './pfc-utils'
  * preallarmi futuri, v4.118/v4.124). Un documento caricato mentre l'app e'
  * chiusa (sera, weekend, settimane intere) NON ha nessuna sveglia armata
  * fino alla prossima apertura: se l'apertura arriva dopo il giorno di
- * preavviso, l'avviso e' perso per sempre. La v4.83 aveva tolto la push di
- * preavviso del server perche' RADDOPPIAVA la sveglia di chi apre l'app;
- * questa funzione la riaccende SOLO per chi la sveglia non puo' averla.
+ * preavviso, l'avviso e' perso per sempre.
  *
- * LA GUARDIA (un solo avviso, mai il doppione): l'app ripresenta il token
- * FCM al server a ogni apertura e a ogni ritorno in primo piano (v4.51,
- * throttle 10 minuti) con un upsert che rinfresca fcm_tokens.updated_at.
- * Quindi max(fcm_tokens.updated_at) dell'utente e' l'ULTIMA APERTA certa:
- *   - aggiornata DOPO la creazione della scadenza -> la sync e' girata e le
- *     sveglie dei preallarmi futuri sono armate: la push tace (la sveglia
- *     ha il campo libero, principio v4.83);
- *   - aggiornata PRIMA (app chiusa da allora) oppure nessun token -> nessuna
- *     sync puo' aver armato la sveglia: la push parte.
- * Correzione automatica giorno per giorno: se l'utente apre l'app tra un
- * preavviso e l'altro, i preavvisi successivi tornano ad essere della
- * sveglia locale (guardia qui sopra) senza mai raddoppiare.
+ * v4.134 — LA GUARDIA CAMBIA DA "SVEGLIA ARMATA" A "SVEGLIA CONFERMATA"
+ * (caso reale del 21/12/2026: la sveglia delle 08:30 e' arrivata alle
+ * 10:50). Fino alla v4.133 la push di rete taceva quando l'app era stata
+ * aperta DOPO la creazione della scadenza (guardia sul max di
+ * fcm_tokens.updated_at > createdAt): ragionava sull'ARMATURA, ma un
+ * allarme armato puo' NON SCATTARE — Android (soprattutto gli skin tipo
+ * realme/vivo con restrizioni batteria, v4.130-v4.131) puo' rimandare
+ * l'allarme di ore, e il server restava zitto per tutto il giorno: nessun
+ * avviso di rete nei giorni di piano, nessun recupero (la sync che
+ * riparerebbe gira solo a app aperta). Da oggi il telefono confessa QUANDO
+ * l'avviso del piano e' stato EROGATO: l'app, alla sync (a ogni apertura),
+ * trova il preallarme scattato nel vassoio o lo recupera al volo (v4.134
+ * lato app) e chiama POST /api/documenti/scadenza/allarme-confermato —
+ * scadenze.allarme_locale_il = oggi. SOLO quella prova fa tacere la push:
+ *   - sveglia scattata e utente ha aperto l'app -> conferma -> push tace
+ *     (un avviso solo, come sempre);
+ *   - sveglia scattata ma app mai aperta -> nessuna conferma -> push di
+ *     rete alle 10:05/10:15 (il doppione possibile e' lo stesso che il
+ *     giorno stesso accetta dalla v4.87: "mai il silenzio, al peggio un
+ *     doppione", principio v4.118);
+ *   - sveglia persa/rimandata (il caso del 21/12) -> la push arriva come
+ *     la rete che mancava, e a app aperta il recupero locale segna erogato
+ *     senza ripeterlo (campo preavvisoConsegnatoOggi della lista).
+ * Il doppio segno resta ONE-VERSO: una sola push di rete per scadenza
+ * (flag pushInviata, chiavetta 6): la prima push accettata spegne le
+ * successive (il giorno stesso ha la sua rete dedicata intatta).
  *
- * QUANDO la chiama il cron (/api/scadenze/check, unico chiamante): il giorno
- * e' uno dei giorni di preavviso (giorniDiPreavviso) e l'ora italiana e'
- * dentro la finestra (v4.87: dopo le 10:00 italiane, FINESTRA_PUSH_OGGI_MINUTI:
- * la stessa del giorno stesso — chi la sveglia ce l'ha scattata alle 08:30,
- * chi no riceve la rete). La chance unica del cron Vercel 09:15 UTC
- * (10:15 it. solare) e' dentro e porta la push; i giri manuali del mattino
- * restano a campanelle.
+ * QUANDO la chiama il cron (/api/scadenze/check): il giorno e' uno dei
+ * giorni di preavviso (giorniDiPreavviso) e l'ora italiana e' dentro la
+ * finestra (v4.87: dopo le 10:00 italiane, FINESTRA_PUSH_OGGI_MINUTI).
+ * Il giro Vercel 09:15 UTC (10:15 it. solare) e le chance di riserva
+ * GitHub (v4.134: 09:05 e 09:35 UTC, workflow scadenze-riserva.yml) sono
+ * dentro e portano la push; i giri manuali del mattino restano a
+ * campanelle.
  *
  * UNA SOLA VOLTA PER SCADENZA: push consegnata (fcm+web > 0) ->
- * scadenze.push_inviata = true (il significato storico v4.58, riportato in
- * vita): la guardia "notificata && pushInviata" del cron saltera' questa
- * scadenza nei giorni successivi. Push NON consegnata -> flag non scritto ->
- * la chance dopo (o il giorno di preavviso successivo, col testo aggiornato
- * "Scade tra M giorni") ritenta: mai il silenzio.
+ * scadenze.push_inviata = true: la guardia "notificata && pushInviata"
+ * del capo saltera' questa scadenza nei giorni successivi. Push NON
+ * consegnata -> flag non scritto -> la chance dopo (o il giorno di
+ * preavviso successivo, col testo aggiornato "Scade tra M giorni")
+ * ritenta: mai il silenzio.
  *
- * Il payload e' un NOTIFICATION message (titolo+corpo+canale pfc-alerts-v2):
- * lo mostra Google Play services anche a app chiusa da mesi, senza eseguire
- * codice dell'app. Tag identico all'identifier della sveglia locale del
- * preallarme ("pfc-scad-<id>-p<N>", v4.119): nel caso limite in cui anche la
- * sveglia fosse in vassoio, la push la SOSTITUISCE invece di affiancarsi.
- * data.tipo resta 'scadenza' (riconosciuta dal client v4.124: il tocco apre
- * il documento in deep-link) — nessuna modifica client necessaria.
+ * Il payload e' un NOTIFICATION message (titolo+corpo+canale per token,
+ * fcm-canali.ts): lo mostra Google Play services anche a app chiusa da
+ * mesi, senza eseguire codice dell'app. Tag identico all'identifier della
+ * sveglia locale del preallarme ("pfc-scad-<id>-p<N>", v4.119): nel caso
+ * limite in cui anche la sveglia fosse in vassoio, la push la SOSTITUISCE
+ * invece di affiancarsi. data.tipo resta 'scadenza' (riconosciuta dal
+ * client v4.124: il tocco apre il documento in deep-link).
  * v4.100: ESECUTORE della push di rete "Scade tra N giorni" — la decisione
  * la prende il capo (pushDiRete 'da-inviare'); qui resta la guardia
- * sveglia-armata (chiavetta 7: max fcm_tokens.updated_at vs createdAt).
+ * sveglia-confermata (chiavetta 4/7: allarme_locale_il di oggi, v4.134).
  */
 export async function notifyPreavvisoDiOggi(params: {
   scadenzaId: string
@@ -1048,21 +1068,16 @@ export async function notifyPreavvisoDiOggi(params: {
   filePath: string
   dataScadenza: Date
   giorniPrima: number
-  /** Quando la scadenza e' entrata nel sistema: la sync che arma le sveglie deve essere successiva. */
-  createdAt: Date
+  /** il telefono ha confermato l'avviso di piano di OGGI (allarme_locale_il >= mezzanotte di oggi) */
+  allarmeConfermatoOggi?: boolean
   oggi?: Date
-}): Promise<{ pushSent: number; motivo: 'sveglia-armata' | 'inviata' | 'fallita' }> {
-  const ultimoToken = await db.fcmToken.findFirst({
-    where: { userId: params.userId },
-    orderBy: { updatedAt: 'desc' },
-    select: { updatedAt: true },
-  })
-  if (ultimoToken && ultimoToken.updatedAt > params.createdAt) {
+}): Promise<{ pushSent: number; motivo: 'sveglia-confermata' | 'inviata' | 'fallita' }> {
+  if (params.allarmeConfermatoOggi === true) {
     console.log(
-      '[SCADENZA-PREAVVISO] app aperta dopo la creazione: sveglia locale presumibilmente armata, push tace per',
+      '[SCADENZA-PREAVVISO] sveglia di oggi confermata dal telefono: push tace per',
       params.titolo,
     )
-    return { pushSent: 0, motivo: 'sveglia-armata' }
+    return { pushSent: 0, motivo: 'sveglia-confermata' }
   }
 
   const dataIt = params.dataScadenza.toLocaleDateString('it-IT')

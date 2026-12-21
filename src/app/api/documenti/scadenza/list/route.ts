@@ -16,6 +16,12 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { getSession } from '@/lib/auth'
 import { giorniMancanti, assicuraCampanellePianoDiOggi } from '@/lib/scadenza-notify'
+import { giorniDiPreavviso } from '@/lib/pfc-utils'
+import {
+  leggiRegistroSveglie,
+  pushPreavvisoConsegnataOggi,
+  type RegistroSveglie,
+} from '@/lib/sveglie-registro'
 
 export const dynamic = 'force-dynamic'
 
@@ -108,6 +114,33 @@ export async function GET(req: NextRequest) {
     dettagliConPushOggi = new Set(segni.map((n) => n.detail))
   }
 
+  // v4.134 — LA LISTA DICE ANCHE SE LA PUSH DI RETE DEI GIORNI DI PIANO
+  // ("Scade tra N giorni", i preallarmi 10/3/1/anticipo) e' gia' stata
+  // consegnata OGGI. Il segno vive nel registro sveglie (voce (file, g)
+  // con push 'consegnata' di oggi): la push di rete dei giorni di piano
+  // non scrive righe in campanella, quindi il registro e' l'unico posto
+  // dove il fatto resta scritto. L'app usa il campo per NON ripetere il
+  // recupero locale quando la rete ha gia' avvisato (il doppione
+  // "push alle 10:05 + recupero alle 10:30" del preallarme perso):
+  // stesso ruolo di pushInviataOggi per il giorno stesso (v4.121).
+  // App vecchie ignorano il campo; server vecchi senza campo = recupero
+  // come sempre (mai il silenzio per un campo mancante).
+  const scadenzePianoDiOggi = imminenti.filter((s) => {
+    const g = giorniMancanti(s.dataScadenza, oggi)
+    return g > 0 && giorniDiPreavviso(s.anticipoGiorni).includes(g)
+  })
+  let registro: RegistroSveglie = {}
+  if (scadenzePianoDiOggi.length > 0) {
+    registro = await leggiRegistroSveglie().catch(() => ({}))
+  }
+  const preavvisiConsegnati = new Set<string>()
+  for (const s of scadenzePianoDiOggi) {
+    const g = giorniMancanti(s.dataScadenza, oggi)
+    if (pushPreavvisoConsegnataOggi(registro, s.filePath, g, inizioOggi)) {
+      preavvisiConsegnati.add(s.filePath)
+    }
+  }
+
   return NextResponse.json({
     scadenze: imminenti.map((s) => ({
       id: s.id,
@@ -118,6 +151,10 @@ export async function GET(req: NextRequest) {
       pagata: s.pagata,
       // v4.81: campo nuovo; le app vecchie lo ignorano da sole.
       pushInviataOggi: dettagliConPushOggi.has(s.filePath),
+      // v4.134: la push di rete dei giorni di piano e' gia' stata consegnata
+      // oggi? (registro sveglie; false per il giorno stesso e i giorni non
+      // di piano, dove il campo non ha significato).
+      preavvisoConsegnatoOggi: preavvisiConsegnati.has(s.filePath),
     })),
   })
 }

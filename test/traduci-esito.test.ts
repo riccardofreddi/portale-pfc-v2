@@ -34,6 +34,13 @@ describe('traduciEsitoSveglia — i testi veri del registro, uno per uno', () =>
     expect(traduciEsitoSveglia('push di rete non consegnata: il giro riprova')).toBe('avviso non arrivato: il sistema riproverà')
   })
 
+  test('v4.134: il testo NUOVO della push taciuta ("sveglia confermata dal telefono") si traduce come il vecchio', () => {
+    // la guardia v4.134 ha cambiato la frase del registro: la storia vecchia
+    // ("sveglia armata dall'app") e le voci nuove devono restare leggibili.
+    expect(traduciEsitoSveglia('push di rete taciuta: sveglia confermata dal telefono')).toBe('il telefono aveva già avvisato (sveglia 8:30): nessun avviso doppio')
+    expect(traduciEsitoSveglia("campanella avvisi creata in app · push di rete taciuta: sveglia confermata dal telefono")).toBe('messaggio arrivato in app · il telefono aveva già avvisato (sveglia 8:30): nessun avviso doppio')
+  })
+
   test('push di riserva del giorno stesso ("Scade OGGI"): le tre voci del giro', () => {
     expect(traduciEsitoSveglia('push "Scade OGGI" consegnata')).toBe('avviso di riserva arrivato sul telefono (app chiusa)')
     expect(traduciEsitoSveglia('push "Scade OGGI" taciuta: sveglia confermata dal telefono')).toBe('il telefono aveva già avvisato (sveglia 8:30): nessun avviso doppio')
