@@ -11,7 +11,22 @@ const ITERATIONS = 100_000
 const KEY_LENGTH = 32
 const DIGEST = 'sha256'
 const SESSION_COOKIE = 'pfc_session'
-const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7
+// v4.133: la sessione dura 180 GIORNI (prima 7). Il portale e' un archivio
+// che i clienti aprono anche a distanza di settimane o mesi: 7 giorni
+// fissi sloggavano tutti al rientro, e con la sessione morta smettevano
+// di girare dati freschi e polling. Con il RINNOVO a ogni apertura (vedi
+// /api/auth/me) la scadenza scorre in avanti a ogni uso: i 180 giorni
+// valgono dall'ULTIMO uso, non dal login. Chi resta via piu' di sei mesi
+// rifa' il login: compromesso accettato per una sessione a cookie. Il
+// rinnovo esiste SOLO per token ancora VALIDI: un token scaduto non si
+// rinnova mai.
+const SESSION_TTL_GIORNI = 180
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * SESSION_TTL_GIORNI
+// v4.133: /api/auth/me rieffette il token solo quando ha ALMENO un giorno
+// di vita: niente token nuovo a ogni chiamata (il giro manutenzione chiama
+// /me ogni 10 secondi con l'app aperta) e basta un avvio al giorno per
+// tenere la sessione giovane.
+const SESSION_RINNOVO_DOPO_SECONDS = 60 * 60 * 24
 const JWT_SECRET = new TextEncoder().encode(process.env.APP_SECRET ?? 'dev-secret-change-me')
 
 const LOGIN_MAX_ATTEMPTS = 5
@@ -103,6 +118,23 @@ export async function verificaSessione(token: string): Promise<SessionPayload | 
   } catch {
     return null
   }
+}
+
+/**
+ * v4.133 - TRUE se il token di sessione e' vecchio abbastanza da valere un
+ * rinnovo (sliding session). `iat` e' l'istante di emissione del token in
+ * secondi UNIX. La soglia e' di UN giorno: rinnovare a ogni chiamata
+ * creerebbe un token nuovo a ogni giro del poll manutenzione; con la
+ * soglia basta un avvio al giorno e la sessione non muore mai finche'
+ * l'app viene usata.
+ * ATTENZIONE: vale SOLO per token ANCORA VALIDI - chi chiama questa
+ * funzione deve aver gia' verificato la sessione con getSession() o
+ * verificaSessione(). Un token scaduto non si rinnova MAI: altrimenti
+ * basterebbe riaprire l'app per resuscitare all'infinito sessioni morte.
+ */
+export function sessioneDaRinnovare(iat: number): boolean {
+  const adesso = Math.floor(Date.now() / 1000)
+  return adesso - iat >= SESSION_RINNOVO_DOPO_SECONDS
 }
 
 export async function getSession() {
