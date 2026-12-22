@@ -1037,10 +1037,11 @@ export { giorniDiPreavviso } from './pfc-utils'
  * QUANDO la chiama il cron (/api/scadenze/check): il giorno e' uno dei
  * giorni di preavviso (giorniDiPreavviso) e l'ora italiana e' dentro la
  * finestra (v4.87: dopo le 10:00 italiane, FINESTRA_PUSH_OGGI_MINUTI).
- * Il giro Vercel 09:15 UTC (10:15 it. solare) e le chance di riserva
- * GitHub (v4.134: 09:05 e 09:35 UTC, workflow scadenze-riserva.yml) sono
- * dentro e portano la push; i giri manuali del mattino restano a
- * campanelle.
+ * I giri Vercel 09:05, 09:15 e 09:35 UTC (10:05/10:15/10:35 it. solare;
+ * v4.135: le due chance di riserva stanno nei crons di vercel.json, dove
+ * CRON_SECRET viaggia da solo con le chiamate cron - il workflow
+ * scadenze-riserva.yml di v4.134 e' uscito dal repo) sono dentro e
+ * portano la push; i giri manuali del mattino restano a campanelle.
  *
  * UNA SOLA VOLTA PER SCADENZA: push consegnata (fcm+web > 0) ->
  * scadenze.push_inviata = true: la guardia "notificata && pushInviata"
