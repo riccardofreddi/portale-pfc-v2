@@ -146,7 +146,11 @@ describe('giorno di piano (g=1) con anticipo 6', () => {
 
       expect(esito.preavvisi).toBe(1)
       expect(sendPushToUserCanali).toHaveBeenCalledTimes(1)
-      expect((sendPushToUserCanali as jest.Mock).mock.calls[0][1].title).toBe('⏰ Scade domani')
+      expect((sendPushToUserCanali as jest.Mock).mock.calls[0][1].title).toBe('⏰ Scadenza domani')
+      // v4.137: le stesse parole dell'app (v4.136) — "domani", senza la data.
+      expect((sendPushToUserCanali as jest.Mock).mock.calls[0][1].body).toBe(
+        '"License" scade domani. Aprilo dall\'archivio.',
+      )
       expect(s.pushInviata).toBe(true)
       expect(voceDi(FP, '1')).toBe(
         'campanella avvisi creata in app · push di rete "Scade tra 1 giorni" consegnata (app chiusa)'

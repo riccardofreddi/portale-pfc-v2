@@ -892,8 +892,11 @@ export async function notifyScadenzaDiOggi(params: {
   )?.id ?? null
 
   const esito = await sendPushToUserCanali(params.username, {
-    title: '⏰ Scade OGGI',
-    body: `"${params.titolo}" scade OGGI (${dataIt}). Aprilo dall'archivio.`,
+    // v4.137 — le stesse parole dell'app (v4.136): "Scadenza oggi" senza la
+    // data nel corpo. La data resta nel testo della campanella qui sotto:
+    // in una lista serve, in una sveglia no (l'utente del 23/12/2026).
+    title: '⏰ Scadenza oggi',
+    body: `"${params.titolo}" scade OGGI. Aprilo dall'archivio.`,
     url: scadenzaPushUrl(params.filePath),
     // v4.81 — TAG ALLINEATO ALLA SVEGLIA LOCALE. L'app (expo-notifications,
     // verificato su ExpoPresentationDelegate.kt 0.29) posta le sue notifiche
@@ -1083,9 +1086,16 @@ export async function notifyPreavvisoDiOggi(params: {
 
   const dataIt = params.dataScadenza.toLocaleDateString('it-IT')
   const giorni = params.giorniPrima
+  // v4.137 — le stesse parole dell'app (v4.136): il preallarme del giorno
+  // prima dice "Scadenza domani" senza la data; quelli piu' lontani dicono
+  // "Scadenza tra N giorni" e nel corpo la data resta (a 10 giorni
+  // "domani" non basta).
   const esito = await sendPushToUserCanali(params.username, {
-    title: giorni === 1 ? '⏰ Scade domani' : `⏰ Scade tra ${giorni} giorni`,
-    body: `"${params.titolo}" scade il ${dataIt}. Aprilo dall'archivio.`,
+    title: giorni === 1 ? '⏰ Scadenza domani' : `⏰ Scadenza tra ${giorni} giorni`,
+    body:
+      giorni === 1
+        ? `"${params.titolo}" scade domani. Aprilo dall'archivio.`
+        : `"${params.titolo}" scade tra ${giorni} giorni (il ${dataIt}). Aprilo dall'archivio.`,
     url: scadenzaPushUrl(params.filePath),
     tag: `pfc-scad-${params.scadenzaId}-p${giorni}`,
     data: {
