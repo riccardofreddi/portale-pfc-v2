@@ -3,11 +3,14 @@
  *   body: { token, device?, canaleAvvisi? }
  *   - Registra (o aggiorna) un token FCM per l'utente loggato (app nativa v3).
  *   - v4.99: l'app aggiornata dichiara in "canaleAvvisi" il canale Android
- *     che ha creato ('pfc-alerts-v3'); il server lo annota nel campo gia'
+ *     che ha creato; il server lo annota nel campo gia'
  *     esistente "device" ('Android/av3', fcm-canali.ts) SENZA toccare lo
  *     schema del database: da quel momento ogni push FCM per questo
  *     telefono (di prova e vere) parte sul canale che sa suonare. Valori
  *     estranei o assenti (telefoni vecchi) = dispositivo come sempre.
+ *   - v4.139: la lista bianca ha DUE valori: 'pfc-alerts-v4' (app dalla
+ *     v4.138, il canale che nasce ricreato a ogni aggiornamento) e
+ *     'pfc-alerts-v3' (app 1.88.37, finche' non installa la v4.138).
  *
  * DELETE /api/push/fcm
  *   body: { token }
@@ -36,7 +39,8 @@ export async function POST(req: NextRequest) {
     const device: string | undefined = body?.device
     // v4.99: la dichiarazione del canale dell'app aggiornata (vedi header).
     // unknown di proposito: dispositivoConCanale accetta qualunque cosa e
-    // annotta il segno SOLO per il valore esatto 'pfc-alerts-v3'.
+    // annotta il segno SOLO per i valori esatti 'pfc-alerts-v4' (v4.139,
+    // app dalla v4.138) e 'pfc-alerts-v3' (v4.126-v4.137).
     const canaleAvvisi: unknown = body?.canaleAvvisi
     const deviceFinale = dispositivoConCanale(device, canaleAvvisi)
 
